@@ -159,6 +159,14 @@ class GatewayTests(unittest.TestCase):
         batch.configure({"1":"Temperatura"})
         self.assertEqual(batch.ingest("Temperatura","25",126), {"field1":"25"})
 
+    def test_private_labels_use_read_key(self):
+        response=MagicMock()
+        response.json.return_value={"channel":{"id":3525716,"field1":"Temperatura"}}
+        with patch.object(gateway.requests,"get",return_value=response) as get:
+            labels=gateway.public_field_labels("3525716","READ-TEST")
+            self.assertEqual(labels["field1"],"Temperatura")
+            self.assertEqual(get.call_args.kwargs["params"],{"results":0,"api_key":"READ-TEST"})
+
     def test_partial_batch_sends_without_missing_sensor(self):
         batch=gateway.PartialBatch()
         batch.configure({"1":"Temperatura","2":"Humitat","3":"Llum"})

@@ -25,8 +25,8 @@ import requests
 import serial
 from serial.tools import list_ports
 
-APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.10 NOMS (beta)"
-APP_VERSION = "5.1.10-noms-beta"
+APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.11 NOMS (beta)"
+APP_VERSION = "5.1.11-noms-beta"
 PROJECT_NAME = "Estació Meteorològica en Xarxa"
 AUTHOR = "Ignasi Sánchez Rodríguez"
 PROGRAM_NAME = "Mentoria 4.0"
@@ -332,13 +332,16 @@ def identify_channel(write_key):
     return cid
 
 
-def public_field_labels(cid):
+def public_field_labels(cid, read_key=None):
     cid = valid_channel_id(cid)
     if not cid:
         raise ValueError("ID incorrecte")
+    params = {"results": 0}
+    if read_key:
+        params["api_key"] = read_key
     response = requests.get(
         f"https://api.thingspeak.com/channels/{cid}/feeds.json",
-        params={"results": 0}, timeout=8,
+        params=params, timeout=8,
     )
     response.raise_for_status()
     channel = response.json().get("channel", {})
@@ -512,12 +515,63 @@ class GatewayApp:
                 self.channel_note = "Identificant el canal automàticament..."
                 if self.mapping_window is not None and self.mapping_window.winfo_exists():
                     self.mapping_window.destroy()
-                for k in ("channel_id","verified_channel_id","field_labels","name_mapping"):
+                for k in ("channel_id","verified_channel_id","field_labels","name_mapping","manual_channel_id","read_api_key"):
                     self.cfg.pop(k,None)
             self.cfg["api_key"] = key.strip()
             save_config(self.cfg)
             messagebox.showinfo(APP_NAME, "API Key guardada.")
             self.restart_gateway()
+
+    def configure_read_channel(self):
+        win = tk.Toplevel(self.root)
+        win.title("Canal ThingSpeak")
+        win.geometry("565x300")
+        win.resizable(False,False)
+        frm = ttk.Frame(win,padding=16)
+        frm.pack(fill="both",expand=True)
+        ttk.Label(frm,text="ID del canal (opcional)",font=("Segoe UI",10,"bold")).pack(anchor="w")
+        cid_var=tk.StringVar(value=str(self.cfg.get("manual_channel_id") or self.cfg.get("verified_channel_id") or ""))
+        ttk.Entry(frm,textvariable=cid_var,width=35).pack(fill="x",pady=(4,9))
+        ttk.Label(frm,text="Read API Key (només per a canals privats)").pack(anchor="w")
+        read_var=tk.StringVar(value=self.cfg.get("read_api_key",""))
+        ttk.Entry(frm,textvariable=read_var,show="*",width=35).pack(fill="x",pady=(4,8))
+        ttk.Label(frm,text="L’ID identifica el canal. La clau de lectura permet obtenir els noms privats. La Write API Key continua determinant on s’envien les dades.",wraplength=520).pack(anchor="w")
+        note=tk.StringVar()
+        ttk.Label(frm,textvariable=note,wraplength=520).pack(anchor="w",pady=6)
+        def apply():
+            raw=cid_var.get().strip()
+            cid=valid_channel_id(raw)
+            verified=valid_channel_id(self.cfg.get("verified_channel_id"))
+            if raw and not cid:
+                note.set("L’ID ha de ser numèric i positiu.")
+                return
+            if cid and verified and cid!=verified:
+                note.set(f"L’ID no coincideix amb el canal d’escriptura ({verified}).")
+                return
+            if read_var.get().strip() and not (cid or verified):
+                note.set("Introdueix l’ID per utilitzar la clau de lectura.")
+                return
+            previous=valid_channel_id(self.cfg.get("manual_channel_id") or self.cfg.get("channel_id"))
+            if cid and previous and cid!=previous:
+                self.cfg.pop("field_labels",None)
+                self.cfg.pop("name_mapping",None)
+                if self.mapping_window is not None and self.mapping_window.winfo_exists():
+                    self.mapping_window.destroy()
+            self.cfg["manual_channel_id"]=cid
+            self.cfg["read_api_key"]=read_var.get().strip()
+            try:
+                save_config(self.cfg)
+            except OSError:
+                note.set("No s’ha pogut desar la configuració.")
+                return
+            win.destroy()
+            self.restart_gateway()
+        row=ttk.Frame(frm)
+        row.pack(fill="x",side="bottom")
+        ttk.Button(row,text="Desa i actualitza camps",command=apply).pack(side="right")
+        ttk.Button(row,text="Cancel·la",command=win.destroy).pack(side="right",padx=8)
+        win.transient(self.root)
+        win.grab_set()
 
     def change_fields(self) -> None:
         if self.mapping_window is not None and self.mapping_window.winfo_exists():
@@ -526,7 +580,7 @@ class GatewayApp:
         win = tk.Toplevel(self.root)
         self.mapping_window = win
         win.title("Emparellament de camps")
-        win.geometry("680x505")
+        win.geometry("680x545")
         win.resizable(False, False)
         frm = ttk.Frame(win, padding=16)
         frm.pack(fill="both", expand=True)
@@ -535,6 +589,7 @@ class GatewayApp:
         ttk.Label(frm, textvariable=info, wraplength=610).pack(anchor="w", pady=(5, 8))
         channel_info = tk.StringVar(value=self.channel_note)
         ttk.Label(frm, textvariable=channel_info, wraplength=620).pack(anchor="w", pady=(0,8))
+        ttk.Button(frm, text="Canal privat / ID manual...", command=self.configure_read_channel).pack(anchor="w", pady=(0,8))
         labels = [tk.StringVar(value=f"Field {i}") for i in range(1,9)]
         names = normalize_mapping(self.cfg.get("name_mapping"))
         vars_ = [tk.StringVar(value=names.get(str(i), "")) for i in range(1,9)]
@@ -766,7 +821,8 @@ class GatewayApp:
 
     def _read_labels(self, key, cid):
         try:
-            labels = public_field_labels(cid)
+            read_key = self.cfg.get("read_api_key")
+            labels = public_field_labels(cid, read_key) if read_key else public_field_labels(cid)
         except (requests.RequestException, ValueError, TypeError, AttributeError):
             if self.cfg.get("api_key") == key:
                 self.channel_note = (f"Canal {cid} · noms dels camps desats." if any((self.cfg.get("field_labels") or {}).values()) else f"Canal {cid}: camps no accessibles. Assigna Field 1–8.")
@@ -785,6 +841,7 @@ class GatewayApp:
         cid = valid_channel_id(self.cfg.get("verified_channel_id"))
         if not key:
             return
+        manual = valid_channel_id(self.cfg.get("manual_channel_id"))
         if not cid:
             self.channel_note = "Identificant el canal automàticament..."
             self.ui("Configurant ThingSpeak", "Identificant el canal amb la Write API Key.")
@@ -803,6 +860,19 @@ class GatewayApp:
             if not self._remember_channel(key, cid):
                 return
         self.actual_channel_id = cid
+        if manual and manual != cid:
+            self.cfg.pop("manual_channel_id",None)
+            self.cfg.pop("read_api_key",None)
+            self.cfg.pop("field_labels",None)
+            self.cfg.pop("name_mapping",None)
+            self.channel_note = f"ID manual incorrecte. El canal d’escriptura és {cid}. Torna a assignar els camps."
+            try:
+                save_config(self.cfg)
+            except OSError:
+                pass
+            if self.mapping_window is not None:
+                self.root.after(0,self.mapping_window.destroy)
+            return
         if not self.stop_event.is_set():
             self._read_labels(key, cid)
 
