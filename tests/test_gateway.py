@@ -143,6 +143,21 @@ class GatewayTests(unittest.TestCase):
         with patch.object(gateway.list_ports, "comports", return_value=[p]):
             self.assertIsNone(gateway.find_microbit_port())
 
+    def test_named_parser_and_mapping(self):
+        self.assertEqual(gateway.parse_named(b"PM2.5:21\r\n"), ("PM2.5", "21"))
+        self.assertIsNone(gateway.parse_named(b"PM2.5:21"))
+        self.assertIsNone(gateway.parse_named(b"PM2.5:NaN\n"))
+        self.assertIsNone(gateway.parse_named(b"10,20,30\n"))
+        batch = gateway.NamedBatch()
+        batch.configure({"2": "Humitat", "5": "Temperatura"})
+        self.assertIsNone(batch.ingest("Temperatura", "23", 0))
+        self.assertEqual(batch.ingest("Humitat", "50", 1), {"field2":"50","field5":"23"})
+        batch.clear()
+        self.assertIsNone(batch.ingest("Humitat", "51", 2))
+        self.assertIsNone(batch.ingest("Temperatura", "24", 125))
+        batch.configure({"1":"Temperatura"})
+        self.assertEqual(batch.ingest("Temperatura","25",126), {"field1":"25"})
+
     def test_config_store_and_load(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

@@ -25,8 +25,8 @@ import requests
 import serial
 from serial.tools import list_ports
 
-APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.6 (beta)"
-APP_VERSION = "5.1.6-beta"
+APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.7 (beta)"
+APP_VERSION = "5.1.7-beta"
 PROJECT_NAME = "Estació Meteorològica en Xarxa"
 AUTHOR = "Ignasi Sánchez Rodríguez"
 PROGRAM_NAME = "Mentoria 4.0"
@@ -48,6 +48,7 @@ MAX_LINE = 512
 PARTIAL_TIMEOUT = 2.0
 SILENCE_WARNING = 45.0
 RETRY_DELAY = 2.0
+GUIDE_URL = "https://isanch45.github.io/microbit-thingspeak-pwa/guia-webusb.html"
 WEBUSB_HINT = "A MakeCode: fletxa al costat de Transfereix > Desconnecta. No treguis el cable USB."
 
 
@@ -176,6 +177,54 @@ def parse_frame(raw: bytes, expected_fields: int = 0):
     return line, parts
 
 
+def parse_named(raw):
+    """MakeCode serial.writeValue: name:value, one complete line."""
+    if len(raw) > MAX_LINE or not raw.endswith(b"\n"):
+        return None
+    try:
+        line = raw.decode("utf-8", errors="strict").strip()
+    except UnicodeDecodeError:
+        return None
+    name, sep, value = line.partition(":")
+    name, value = name.strip(), value.strip()
+    if not sep or not re.fullmatch(r"[^,:\r\n\x00-\x1f]{1,64}", name) or not is_numeric(value):
+        return None
+    return name, value
+
+
+def normalize_mapping(mapping):
+    result = {}
+    if isinstance(mapping, dict):
+        for field in map(str, range(1, 9)):
+            name = mapping.get(field)
+            if isinstance(name, str) and name.strip() and name not in result.values():
+                result[field] = name
+    return result
+
+
+class NamedBatch:
+    def __init__(self):
+        self.mapping = {}
+        self.pending = {}
+
+    def configure(self, mapping):
+        mapping = normalize_mapping(mapping)
+        if mapping != self.mapping:
+            self.mapping = mapping
+            self.pending.clear()
+
+    def ingest(self, name, value, now):
+        if name in self.mapping.values():
+            self.pending[name] = (value, now)
+        self.pending = {n: v for n, v in self.pending.items() if now - v[1] <= 120}
+        if self.mapping and all(n in self.pending for n in self.mapping.values()):
+            return {f"field{k}": self.pending[n][0] for k, n in self.mapping.items()}
+        return None
+
+    def clear(self):
+        self.pending.clear()
+
+
 class FrameReader:
     """Bounded newline framing; never publish partial lines after timeout."""
     def __init__(self):
@@ -218,19 +267,22 @@ class GatewayApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         root.title(APP_NAME)
-        root.geometry("650x350")
+        root.geometry("760x370")
         root.resizable(False, False)
 
         self.cfg = load_config()
         self.stop_event = threading.Event()
         self.worker: threading.Thread | None = None
         self.closing = False
+        self.paused = False
         self.ser: serial.Serial | None = None
         self.last_raw_response = ""
         self.last_sent_line = ""
         self.last_entry_id = ""
         self.last_received_line = ""
         self.rejected_frames = 0
+        self.detected_names = set(normalize_mapping(self.cfg.get("name_mapping")).values())
+        self.names_lock = threading.Lock()
 
         frame = ttk.Frame(root, padding=18)
         frame.pack(fill="both", expand=True)
@@ -255,6 +307,7 @@ class GatewayApp:
             box, textvariable=self.detail_var, wraplength=500
         ).pack(anchor="w", pady=(8, 0))
 
+        ttk.Button(frame, text="Com desconnectar MakeCode?", command=lambda: webbrowser.open(GUIDE_URL)).pack(anchor="w", pady=(8, 0))
         ttk.Separator(frame).pack(fill="x", pady=10)
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x")
@@ -274,6 +327,8 @@ class GatewayApp:
         ttk.Button(buttons, text="Surt", command=self.on_close).pack(
             side="right"
         )
+        self.pause_button = ttk.Button(buttons, text="Pausa", command=self.toggle_pause)
+        self.pause_button.pack(side="left", padx=(8, 0))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         if not self.cfg.get("api_key"):
@@ -317,17 +372,59 @@ class GatewayApp:
             self.restart_gateway()
 
     def change_fields(self) -> None:
-        count = simpledialog.askinteger(
-            APP_NAME, "Nombre de camps esperats (0 = automàtic, 1–8 = fix):",
-            minvalue=0, maxvalue=8, initialvalue=self.cfg.get("expected_fields", 0),
-            parent=self.root,
-        )
-        if count is None:
-            return
-        self.cfg["expected_fields"] = count
-        self.cfg.pop("require_crc", None)
-        save_config(self.cfg)
-        self.restart_gateway()
+        win = tk.Toplevel(self.root)
+        win.title("Emparellament de sensors")
+        win.geometry("540x560")
+        frm = ttk.Frame(win, padding=16)
+        frm.pack(fill="both", expand=True)
+        mode = tk.StringVar(value=self.cfg.get("data_mode", "csv"))
+        count = tk.StringVar(value=str(self.cfg.get("expected_fields", 0)))
+        fields = normalize_mapping(self.cfg.get("name_mapping"))
+        vars_ = [tk.StringVar(value=fields.get(str(i), "")) for i in range(1, 9)]
+        ttk.Label(frm, text="Format de dades", font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        ttk.Radiobutton(frm, text="Per comes (CSV)", variable=mode, value="csv").pack(anchor="w")
+        ttk.Radiobutton(frm, text="Per noms (serial.writeValue)", variable=mode, value="names").pack(anchor="w")
+        row = ttk.Frame(frm)
+        row.pack(fill="x", pady=6)
+        ttk.Label(row, text="Camps CSV esperats (0 = automàtic):").pack(side="left")
+        ttk.Combobox(row, textvariable=count, values=list(range(9)), state="readonly", width=4).pack(side="right")
+        ttk.Label(frm, text="Assigna els noms detectats als camps de ThingSpeak.").pack(anchor="w", pady=(12, 4))
+        combos = []
+        for i, var in enumerate(vars_, 1):
+            row = ttk.Frame(frm)
+            row.pack(fill="x", pady=3)
+            ttk.Label(row, text=f"Field {i}", width=12).pack(side="left")
+            combo = ttk.Combobox(row, textvariable=var, state="readonly")
+            combo.pack(side="left", fill="x", expand=True)
+            combos.append(combo)
+        note = tk.StringVar(value="Els canvis es desen automàticament.")
+        ttk.Label(frm, textvariable=note, wraplength=480).pack(anchor="w", pady=8)
+        def save(*args):
+            selected = [v.get() for v in vars_ if v.get()]
+            if len(selected) != len(set(selected)):
+                note.set("Cada nom només es pot assignar a un camp.")
+                return
+            self.cfg["data_mode"] = mode.get()
+            self.cfg["expected_fields"] = int(count.get())
+            self.cfg["name_mapping"] = {str(i): v.get() for i, v in enumerate(vars_, 1) if v.get()}
+            self.cfg.pop("require_crc", None)
+            try:
+                save_config(self.cfg)
+                note.set("Canvis desats automàticament.")
+            except OSError:
+                note.set("No s'han pogut desar els canvis.")
+        for v in [mode, count, *vars_]:
+            v.trace_add("write", save)
+        def refresh():
+            if not win.winfo_exists():
+                return
+            with self.names_lock:
+                names = sorted(self.detected_names)
+            for combo in combos:
+                combo.configure(values=["", *names])
+            win.after(700, refresh)
+        refresh()
+        ttk.Button(frm, text="Tanca", command=win.destroy).pack(anchor="e")
 
     def show_about(self) -> None:
         win = tk.Toplevel(self.root)
@@ -431,7 +528,29 @@ class GatewayApp:
             except (RuntimeError, tk.TclError):
                 pass
 
+    def toggle_pause(self):
+        if not self.paused:
+            self.paused = True
+            self.pause_button.configure(text="Pausant...", state="disabled")
+            self.stop_gateway()
+            self._pause_when_stopped()
+        else:
+            self.paused = False
+            self.pause_button.configure(text="Pausa", state="normal")
+            self.start_gateway()
+
+    def _pause_when_stopped(self):
+        if self.closing:
+            return
+        if self.worker and self.worker.is_alive():
+            self.root.after(150, self._pause_when_stopped)
+        else:
+            self.pause_button.configure(text="Reprèn", state="normal")
+            self.ui("Pausat", "Port alliberat. Ja pots programar amb MakeCode.")
+
     def restart_gateway(self) -> None:
+        if self.paused:
+            return
         self.stop_gateway()
         self.root.after(500, self._restart_when_stopped)
 
@@ -444,6 +563,8 @@ class GatewayApp:
             self.start_gateway()
 
     def start_gateway(self) -> None:
+        if self.paused or self.closing:
+            return
         if self.worker and self.worker.is_alive():
             return
         if not self.cfg.get("api_key"):
@@ -467,11 +588,6 @@ class GatewayApp:
             interval = max(DEFAULT_INTERVAL, int(self.cfg.get("interval", DEFAULT_INTERVAL)))
         except (ValueError, TypeError):
             interval = DEFAULT_INTERVAL
-        try:
-            expected = int(self.cfg.get("expected_fields", 0))
-            expected = expected if 0 <= expected <= 8 else 0
-        except (ValueError, TypeError):
-            expected = 0
         self.rejected_frames = 0
         self.last_received_line = ""
         while not self.stop_event.is_set():
@@ -484,6 +600,8 @@ class GatewayApp:
                 self.ser = serial.Serial(port, BAUD, timeout=1)
                 self.ser.reset_input_buffer()
                 reader = FrameReader()
+                batch = NamedBatch()
+                active_mode = None
                 last_rx = time.monotonic()
                 warned = False
                 self.ui("Connectat", f"Micro:bit a {port}. Esperant dades...")
@@ -501,18 +619,50 @@ class GatewayApp:
                         self.ui("Port connectat, sense dades", "Esperant dades de la micro:bit.")
                         warned = True
                     for frame in frames:
-                        try:
-                            line, values = parse_frame(frame, expected)
-                        except ValueError as exc:
-                            self.rejected_frames += 1
-                            self.ui("Trama descartada", str(exc))
+                        mode = self.cfg.get("data_mode", "csv")
+                        if mode != active_mode:
+                            batch.clear()
+                            active_mode = mode
+                        batch.configure(self.cfg.get("name_mapping", {}))
+                        named = parse_named(frame)
+                        if named:
+                            name, value = named
+                            if hasattr(self, "names_lock"):
+                                with self.names_lock:
+                                    if len(self.detected_names) < 64:
+                                        self.detected_names.add(name)
+                            self.last_received_line = f"{name}:{value}"
+                            if mode != "names":
+                                self.ui("Noms de sensors detectats", "Obre Camps per assignar-los.")
+                                continue
+                            fields = batch.ingest(name, value, now)
+                            if not fields:
+                                self.ui("Rebent dades per noms", "Esperant els sensors assignats.")
+                                continue
+                            line = self.last_received_line
+                            values = list(fields.values())
+                        elif mode == "names":
                             continue
-                        self.last_received_line = line
+                        else:
+                            try:
+                                expected = int(self.cfg.get("expected_fields", 0))
+                                expected = expected if 0 <= expected <= 8 else 0
+                            except (ValueError, TypeError):
+                                expected = 0
+                            try:
+                                line, values = parse_frame(frame, expected)
+                            except ValueError as exc:
+                                self.rejected_frames += 1
+                                self.ui("Trama descartada", str(exc))
+                                continue
+                            fields = {f"field{i}": value for i, value in enumerate(values, 1)}
+                            self.last_received_line = line
                         if now - last_attempt < interval:
                             continue
                         last_attempt = now
-                        payload = {"api_key": self.cfg["api_key"]}
-                        payload.update({f"field{i}": value for i, value in enumerate(values, 1)})
+                        payload = {"api_key": self.cfg["api_key"], **fields}
+                        if mode == "names":
+                            batch.clear()
                         try:
                             response = requests.post(
                                 "https://api.thingspeak.com/update.json",

@@ -6,7 +6,7 @@ Aplicació Windows que connecta una BBC micro:bit per USB/sèrie amb ThingSpeak.
 
 > **Estat del codi:** reconstrucció funcional de la versió 5.1.4 a partir del bytecode CPython 3.12 de l'EXE original. El fitxer Python original no s'ha recuperat literalment i el binari resultant no es considera idèntic al distribuït. Vegeu [la traçabilitat tècnica](docs/RECONSTRUCCIO.md).
 
-## Versió 5.1.6 beta — prova prèvia a la distribució
+## Versió 5.1.7 beta — prova prèvia a la distribució
 
 - Identificació per USB VID/PID 0D28:0204 (controlador Microsoft o Mbed).
 - Reconnexió automàtica quan es perd el port; cerca cada dos segons.
@@ -18,6 +18,18 @@ Aplicació Windows que connecta una BBC micro:bit per USB/sèrie amb ThingSpeak.
 - El CSV antic continua funcionant, però una pèrdua de dígits que doni un CSV numèric vàlid no és detectable sense checksum. El connector accepta també el format protegit antic si la placa ja l'emet, però no l'exigeix mai. Consulta [protocol CSV](docs/PROTOCOL_515.md).
 
 **Beta:** executable de prova reconstruït, no substitueix automàticament el distribuït. Cal validar maquinari, reconnectar físicament i confirmar lectures reals abans de publicar una versió estable. No s'ha recuperat el logotip institucional original.
+
+### Pausa per programar
+
+Prem Pausa i espera que l’estat indiqui Pausat. Aparella i programa amb MakeCode; després desconnecta WebUSB i prem Reprèn.
+
+### Emparellament per noms (5.1.7)
+Amb serial.writeValue("Temperatura", valor) i serial.writeValue("Humitat", valor),
+el connector detecta els noms. Obre Camps, selecciona Per noms i assigna cada
+sensor a un Field 1–8. Els canvis es desen automàticament. S'envia un conjunt
+quan tots els noms assignats tenen una lectura nova (màxim 120 s d'antiguitat).
+El mode Per comes continua sent el predeterminat.
+[Guia WebUSB](https://isanch45.github.io/microbit-thingspeak-pwa/guia-webusb.html).
 
 ## Funcionalitat
 

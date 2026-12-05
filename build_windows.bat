@@ -1,12 +1,12 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-echo Compilant Connector Microbit-ThingSpeak-Serial (5.1.6 beta)
+echo Compilant Connector Microbit-ThingSpeak-Serial (5.1.7 beta)
 py -3.12 -m pip install -r requirements.txt -r requirements-build.txt
 if errorlevel 1 exit /b 1
 py -3.12 -m unittest discover -s tests -v
 if errorlevel 1 exit /b 1
-py -3.12 -m PyInstaller --noconfirm --clean --onefile --windowed --name Connector_Microbit-ThingSpeak-Serial_v5.1.6_beta --icon assets\app_icon.ico --add-data "assets\app_icon.png;assets" microbit_thingspeak_gateway.py
+py -3.12 -m PyInstaller --noconfirm --clean --onefile --windowed --name Connector_Microbit-ThingSpeak-Serial_v5.1.7_beta --icon assets\app_icon.ico --add-data "assets\app_icon.png;assets" microbit_thingspeak_gateway.py
 if errorlevel 1 exit /b 1
-echo EXE reconstruït: dist\Connector_Microbit-ThingSpeak-Serial_v5.1.6_beta.exe
+echo EXE reconstruït: dist\Connector_Microbit-ThingSpeak-Serial_v5.1.7_beta.exe
 exit /b 0
