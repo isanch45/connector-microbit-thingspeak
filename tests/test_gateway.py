@@ -159,6 +159,29 @@ class GatewayTests(unittest.TestCase):
         batch.configure({"1":"Temperatura"})
         self.assertEqual(batch.ingest("Temperatura","25",126), {"field1":"25"})
 
+    def test_partial_batch_sends_without_missing_sensor(self):
+        batch=gateway.PartialBatch()
+        batch.configure({"1":"Temperatura","2":"Humitat","3":"Llum"})
+        batch.ingest("Temperatura","23",100)
+        batch.ingest("Llum","42",100.1)
+        self.assertEqual(batch.ready(100.5,80,15),{})
+        self.assertEqual(batch.ready(101.1,80,15),{"field1":"23","field3":"42"})
+        batch.clear()
+        self.assertEqual(batch.ready(116,101.1,15),{})
+
+    def test_partial_batch_interval_and_freshness(self):
+        batch=gateway.PartialBatch(30)
+        batch.configure({"1":"T","2":"H"})
+        batch.ingest("T","23",100)
+        self.assertEqual(batch.ready(110,100,15),{})
+        batch.ingest("H","50",114)
+        self.assertEqual(batch.ready(115,100,15),{"field1":"23","field2":"50"})
+        self.assertEqual(batch.ready(131,100,15),{"field2":"50"})
+        self.assertEqual(batch.ready(145,100,15),{})
+        batch.ingest("T","24",146)
+        batch.configure({"3":"T"})
+        self.assertEqual(batch.ready(150,100,15),{})
+
     def test_status_only_identification(self):
         response = MagicMock()
         response.json.return_value = {"entry_id": 25, "channel_id": 3525716}

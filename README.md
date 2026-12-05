@@ -6,7 +6,7 @@ Aplicació Windows que connecta una BBC micro:bit per USB/sèrie amb ThingSpeak.
 
 > **Estat del codi:** reconstrucció funcional de la versió 5.1.4 a partir del bytecode CPython 3.12 de l'EXE original. El fitxer Python original no s'ha recuperat literalment i el binari resultant no es considera idèntic al distribuït. Vegeu [la traçabilitat tècnica](docs/RECONSTRUCCIO.md).
 
-## Versió 5.1.9 NOMS beta
+## Versió 5.1.10 NOMS beta
 
 Edició exclusiva per a lectures amb nom (serial.writeValue). No envia CSV.
 Obre **Emparellament de camps** i assigna cada sensor detectat a Field 1–8.
@@ -24,7 +24,7 @@ Beta reconstruïda sense el logotip institucional original; pendent de prova fí
 
 - Connexió automàtica al port USB/COM de la micro:bit, a 115200 bauds.
 - Enviament HTTPS a l'API de ThingSpeak amb un interval mínim de 15 segons.
-- Missatges per noms: **Temperatura:23**, **Humitat:50**, etc. Envia només camps assignats quan tots tenen una lectura recent.
+- Missatges per noms: **Temperatura:23**, **Humitat:50**, etc. Envia els camps assignats amb lectures noves disponibles, sense esperar tots els sensors. Els camps que falten s'ometen, no es reutilitzen lectures enviades. El panell en directe mostra els sensors pendents, rebuts i enviats.
 - Configuració a AppData amb compatibilitat amb fitxer portable i amb configuracions antigues.
 - Botons **Reinicia pont**, **Canvia API Key**, **Debug**, **Quant a** i **Surt**.
 

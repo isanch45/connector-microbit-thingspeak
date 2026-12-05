@@ -25,8 +25,8 @@ import requests
 import serial
 from serial.tools import list_ports
 
-APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.9 NOMS (beta)"
-APP_VERSION = "5.1.9-noms-beta"
+APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.10 NOMS (beta)"
+APP_VERSION = "5.1.10-noms-beta"
 PROJECT_NAME = "Estació Meteorològica en Xarxa"
 AUTHOR = "Ignasi Sánchez Rodríguez"
 PROGRAM_NAME = "Mentoria 4.0"
@@ -231,6 +231,47 @@ class NamedBatch:
         self.pending.clear()
 
 
+class PartialBatch:
+    """Collect fresh mapped samples; never reuse an accepted/attempted batch."""
+    def __init__(self, freshness=30):
+        self.mapping = {}
+        self.pending = {}
+        self.freshness = freshness
+        self.first_at = None
+
+    def configure(self, mapping):
+        mapping = normalize_mapping(mapping)
+        if mapping != self.mapping:
+            self.mapping = mapping
+            self.clear()
+
+    def ingest(self, name, value, now):
+        if name not in self.mapping.values():
+            return
+        self.expire(now)
+        if not self.pending:
+            self.first_at = now
+        self.pending[name] = (value, now)
+
+    def expire(self, now):
+        self.pending = {n: v for n, v in self.pending.items() if 0 <= now-v[1] <= self.freshness}
+        if not self.pending:
+            self.first_at = None
+
+    def ready(self, now, last_attempt, interval):
+        self.expire(now)
+        if not self.pending or now-last_attempt < interval:
+            return {}
+        # Give adjacent serial.writeValue lines time to arrive together.
+        if len(self.pending) < len(self.mapping) and now-self.first_at < 1:
+            return {}
+        return {"field"+k: self.pending[n][0] for k,n in self.mapping.items() if n in self.pending}
+
+    def clear(self):
+        self.pending.clear()
+        self.first_at = None
+
+
 class FrameReader:
     """Bounded newline framing; never publish partial lines after timeout."""
     def __init__(self):
@@ -310,7 +351,7 @@ class GatewayApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         root.title(APP_NAME)
-        root.geometry("800x350")
+        root.geometry("800x535")
         root.resizable(False, False)
 
         self.cfg = load_config()
@@ -330,6 +371,9 @@ class GatewayApp:
         self.last_attempt = float("-inf")
         self.channel_note = "Identificant el canal automàticament..."
         self.names_lock = threading.Lock()
+        self.live_values = {}
+        self.live_sent = {}
+        self.name_counts = {}
 
         frame = ttk.Frame(root, padding=18)
         frame.pack(fill="both", expand=True)
@@ -354,6 +398,17 @@ class GatewayApp:
             box, textvariable=self.detail_var, wraplength=500
         ).pack(anchor="w", pady=(8, 0))
 
+        live = ttk.LabelFrame(frame, text="Sensors en directe", padding=8)
+        live.pack(fill="both", expand=True, pady=(8,0))
+        self.live_table = ttk.Treeview(live, columns=("sensor","value","state"), show="headings", height=5)
+        for column,title,width in (("sensor","Sensor / camp",300),("value","Últim valor",125),("state","Estat",245)):
+            self.live_table.heading(column,text=title)
+            self.live_table.column(column,width=width,anchor="w")
+        scroll = ttk.Scrollbar(live, orient="vertical", command=self.live_table.yview)
+        self.live_table.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right",fill="y")
+        self.live_table.pack(fill="both",expand=True)
+        self.root.after(500,self.refresh_live)
         ttk.Button(frame, text="Com desconnectar MakeCode?", command=self.open_guide).pack(anchor="w", pady=(8, 0))
         ttk.Separator(frame).pack(fill="x", pady=10)
         buttons = ttk.Frame(frame)
@@ -382,6 +437,40 @@ class GatewayApp:
             root.after(250, self.first_run_setup)
         else:
             root.after(400, self.start_gateway)
+
+    def refresh_live(self):
+        if self.closing:
+            return
+        mapping = normalize_mapping(self.cfg.get("name_mapping"))
+        now = time.monotonic()
+        try:
+            freshness = max(30, 2 * int(self.cfg.get("interval", DEFAULT_INTERVAL)))
+        except (ValueError,TypeError):
+            freshness = 30
+        with self.names_lock:
+            values = dict(self.live_values)
+            sent = dict(self.live_sent)
+        rows = []
+        for field,name in mapping.items():
+            sample = values.get(name)
+            if self.paused:
+                state = "Pausat"
+            elif not sample:
+                state = "Pendent de lectura"
+            elif now-sample[1] > freshness:
+                state = "Sense lectura recent"
+            elif sent.get(name) == sample[1]:
+                state = "Enviat"
+            else:
+                state = "Rebut · pendent d'enviament"
+            rows.append((f"Field {field} — {name}", sample[0] if sample else "—", state))
+        if not rows:
+            rows.append(("Sense camps assignats","—","Obre Emparellament de camps"))
+        for item in self.live_table.get_children():
+            self.live_table.delete(item)
+        for row in rows:
+            self.live_table.insert("", "end", values=row)
+        self.root.after(750,self.refresh_live)
 
     def open_guide(self):
         from pathlib import Path
@@ -680,7 +769,7 @@ class GatewayApp:
             labels = public_field_labels(cid)
         except (requests.RequestException, ValueError, TypeError, AttributeError):
             if self.cfg.get("api_key") == key:
-                self.channel_note = f"Canal {cid}: camps no accessibles. Assigna Field 1–8."
+                self.channel_note = (f"Canal {cid} · noms dels camps desats." if any((self.cfg.get("field_labels") or {}).values()) else f"Canal {cid}: camps no accessibles. Assigna Field 1–8.")
             return
         if self.cfg.get("api_key") != key:
             return
@@ -737,7 +826,13 @@ class GatewayApp:
                 self.ser = serial.Serial(port, BAUD, timeout=1)
                 self.ser.reset_input_buffer()
                 reader = FrameReader()
-                batch = NamedBatch()
+                batch = PartialBatch(freshness=max(30, 2*interval))
+                if hasattr(self,"names_lock"):
+                    with self.names_lock:
+                        self.live_values.clear()
+                        self.live_sent.clear()
+                        self.name_counts.clear()
+                        self.detected_names.clear()
                 last_rx = time.monotonic()
                 warned = False
                 self.ui("Connectat", f"Micro:bit a {port}. Esperant dades...")
@@ -754,33 +849,42 @@ class GatewayApp:
                     elif now - last_rx >= SILENCE_WARNING and not warned:
                         self.ui("Port connectat, sense dades", "Esperant dades de la micro:bit.")
                         warned = True
+                    batch.configure(self.cfg.get("name_mapping", {}))
                     for frame in frames:
-                        batch.configure(self.cfg.get("name_mapping", {}))
                         named = parse_named(frame)
                         if not named:
                             self.rejected_frames += 1
-                            self.ui("Format no compatible", "Aquesta versió és per noms. Utilitza serial.writeValue(nom, valor).")
+                            try:
+                                parse_frame(frame)
+                            except ValueError:
+                                pass
+                            else:
+                                self.ui("Format CSV detectat", "Aquesta versió utilitza serial.writeValue(nom, valor).")
                             continue
                         name,value = named
+                        self.last_received_line = f"{name}:{value}"
                         if hasattr(self,"names_lock"):
                             with self.names_lock:
-                                if len(self.detected_names)<64:
-                                    self.detected_names.add(name)
-                        self.last_received_line = f"{name}:{value}"
-                        if not batch.mapping:
-                            self.ui("Sensors detectats", "Obre Emparellament de camps i assigna els sensors.")
-                            continue
-                        fields = batch.ingest(name,value,now)
-                        if not fields:
-                            self.ui("Rebent dades per noms", "Esperant lectures dels sensors assignats.")
-                            continue
-                        if now - self.last_attempt < interval:
-                            continue
+                                # Keep an assigned or channel name immediately; require two
+                                # occurrences for new names to limit one-off corruption.
+                                known = name in batch.mapping.values() or name in (self.cfg.get("field_labels") or {}).values()
+                                if name in self.name_counts or len(self.name_counts) < 128:
+                                    self.name_counts[name] = self.name_counts.get(name,0)+1
+                                if known or self.name_counts.get(name,0)>=2:
+                                    if len(self.detected_names)<64 or known:
+                                        self.detected_names.add(name)
+                                if name in batch.mapping.values():
+                                    self.live_values[name] = (value,now)
+                        batch.ingest(name,value,now)
+                    if frames and not batch.mapping:
+                        self.ui("Sensors detectats", "Obre Emparellament de camps i assigna els sensors.")
+                    fields = batch.ready(now,self.last_attempt,interval)
+                    if fields:
                         self.last_attempt = now
                         key = self.cfg["api_key"]
                         payload = {"api_key":key, **fields}
-                        values = list(fields.values())
-                        line = ", ".join(f"{batch.mapping[k]}:{fields['field'+k]}" for k in batch.mapping)
+                        submitted = {batch.mapping[k]:batch.pending[batch.mapping[k]][1] for k in batch.mapping if "field"+k in fields}
+                        line = ", ".join(f"{batch.mapping[k]}:{fields['field'+k]}" for k in batch.mapping if "field"+k in fields)
                         batch.clear()
                         try:
                             response = requests.post(
@@ -802,10 +906,13 @@ class GatewayApp:
                                     if not self.cfg.get("verified_channel_id") and self._remember_channel(key, actual_channel):
                                         self._read_labels(key, actual_channel)
                                     self.actual_channel_id = actual_channel
+                                if hasattr(self,"names_lock"):
+                                    with self.names_lock:
+                                        self.live_sent.update(submitted)
                                 self.last_sent_line = line
                                 self.last_entry_id = str(entry_id)
                                 self.ui("Enviant a ThingSpeak",
-                                        f"Últim enviament: {line} · Entrada {entry_id}")
+                                        f"Últim enviament ({len(fields)}/{len(batch.mapping)} sensors): {line} · Entrada {entry_id}")
                             else:
                                 self.ui("ThingSpeak ha rebutjat l'enviament",
                                         "Revisa Internet o la Write API Key.")
