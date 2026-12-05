@@ -25,8 +25,8 @@ import requests
 import serial
 from serial.tools import list_ports
 
-APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.8 NOMS (beta)"
-APP_VERSION = "5.1.8-noms-beta"
+APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.9 NOMS (beta)"
+APP_VERSION = "5.1.9-noms-beta"
 PROJECT_NAME = "Estació Meteorològica en Xarxa"
 AUTHOR = "Ignasi Sánchez Rodríguez"
 PROGRAM_NAME = "Mentoria 4.0"
@@ -269,6 +269,43 @@ class FrameReader:
         return frames, rejected
 
 
+def valid_channel_id(value):
+    value = str(value or "")
+    return value if re.fullmatch(r"[1-9][0-9]{0,11}", value) else ""
+
+
+def identify_channel(write_key):
+    """One status-only entry, never a fake measurement."""
+    response = requests.post(
+        "https://api.thingspeak.com/update.json",
+        data={"api_key": write_key, "status": "Connector MeteoEscoles inicialitzat"},
+        timeout=10,
+    )
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict) or int(data.get("entry_id") or 0) <= 0:
+        raise ValueError("Enviament d'estat no acceptat")
+    cid = valid_channel_id(data.get("channel_id"))
+    if not cid:
+        raise ValueError("Resposta sense ID de canal")
+    return cid
+
+
+def public_field_labels(cid):
+    cid = valid_channel_id(cid)
+    if not cid:
+        raise ValueError("ID incorrecte")
+    response = requests.get(
+        f"https://api.thingspeak.com/channels/{cid}/feeds.json",
+        params={"results": 0}, timeout=8,
+    )
+    response.raise_for_status()
+    channel = response.json().get("channel", {})
+    if str(channel.get("id")) != cid:
+        raise ValueError("ID incorrecte")
+    return {f"field{i}": str(channel.get(f"field{i}") or "")[:100] for i in range(1,9)}
+
+
 class GatewayApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -289,7 +326,9 @@ class GatewayApp:
         self.rejected_frames = 0
         self.detected_names = set()
         self.mapping_window = None
-        self.actual_channel_id = ""
+        self.actual_channel_id = valid_channel_id(self.cfg.get("verified_channel_id"))
+        self.last_attempt = float("-inf")
+        self.channel_note = "Identificant el canal automàticament..."
         self.names_lock = threading.Lock()
 
         frame = ttk.Frame(root, padding=18)
@@ -381,9 +420,10 @@ class GatewayApp:
         if key:
             if key.strip() != self.cfg.get("api_key"):
                 self.actual_channel_id = ""
+                self.channel_note = "Identificant el canal automàticament..."
                 if self.mapping_window is not None and self.mapping_window.winfo_exists():
                     self.mapping_window.destroy()
-                for k in ("channel_id","field_labels","name_mapping"):
+                for k in ("channel_id","verified_channel_id","field_labels","name_mapping"):
                     self.cfg.pop(k,None)
             self.cfg["api_key"] = key.strip()
             save_config(self.cfg)
@@ -404,49 +444,16 @@ class GatewayApp:
         ttk.Label(frm, text="Emparellament de camps", font=("Segoe UI", 13, "bold")).pack(anchor="w")
         info = tk.StringVar(value="Esperant noms de la micro:bit...")
         ttk.Label(frm, textvariable=info, wraplength=610).pack(anchor="w", pady=(5, 8))
-        channel = ttk.Frame(frm)
-        channel.pack(fill="x", pady=(0, 8))
-        ttk.Label(channel, text="ID del canal (opcional):").pack(side="left")
-        channel_var = tk.StringVar(value=str(self.cfg.get("channel_id", "") or self.actual_channel_id))
-        ttk.Entry(channel, textvariable=channel_var, width=14).pack(side="left", padx=8)
+        channel_info = tk.StringVar(value=self.channel_note)
+        ttk.Label(frm, textvariable=channel_info, wraplength=620).pack(anchor="w", pady=(0,8))
         labels = [tk.StringVar(value=f"Field {i}") for i in range(1,9)]
         names = normalize_mapping(self.cfg.get("name_mapping"))
         vars_ = [tk.StringVar(value=names.get(str(i), "")) for i in range(1,9)]
         note = tk.StringVar(value="Els canvis es desen automàticament.")
         def update_labels(data):
-            if not win.winfo_exists():
-                return
             for i, label in enumerate(labels, 1):
                 name = data.get(f"field{i}", "")
                 label.set(f"Field {i} — {name}" if name else f"Field {i}")
-        def load_channel():
-            cid = channel_var.get().strip()
-            if not re.fullmatch(r"[1-9][0-9]{0,11}", cid):
-                note.set("Introdueix l'ID numèric del canal.")
-                return
-            note.set("Consultant els camps públics del canal...")
-            def request():
-                try:
-                    data = requests.get(f"https://api.thingspeak.com/channels/{cid}/feed.json", params={"results":0}, timeout=8)
-                    data.raise_for_status()
-                    result = data.json().get("channel", {})
-                    if str(result.get("id")) != cid:
-                        raise ValueError("ID incorrecte")
-                    def apply():
-                        if not win.winfo_exists(): return
-                        self.cfg["channel_id"] = cid
-                        self.cfg["field_labels"] = {f"field{i}": str(result.get(f"field{i}") or "")[:100] for i in range(1,9)}
-                        update_labels(self.cfg["field_labels"])
-                        try:
-                            save_config(self.cfg)
-                            note.set("Noms de camps carregats. Verifica que sigui el canal de la Write API Key.")
-                        except OSError:
-                            note.set("No s'han pogut desar els noms dels camps.")
-                    self.root.after(0, apply)
-                except (requests.RequestException, ValueError, TypeError):
-                    self.root.after(0, lambda: note.set("No s'han pogut consultar els camps públics. Pots assignar per Field 1–8.") if win.winfo_exists() else None)
-            threading.Thread(target=request, daemon=True).start()
-        ttk.Button(channel, text="Carrega camps", command=load_channel).pack(side="left")
         update_labels(self.cfg.get("field_labels") or {})
         table = ttk.Frame(frm)
         table.pack(fill="x")
@@ -482,6 +489,8 @@ class GatewayApp:
             v.trace_add("write",lambda *args, index=i: save(index))
         def refresh():
             if not win.winfo_exists(): return
+            channel_info.set(self.channel_note)
+            update_labels(self.cfg.get("field_labels") or {})
             with self.names_lock:
                 detected=sorted(self.detected_names)
             info.set(f"{len(detected)} sensors detectats: "+", ".join(detected) if detected else "Esperant lectures amb nom (serial.writeValue).")
@@ -648,12 +657,74 @@ class GatewayApp:
         except Exception:
             pass
 
+    def _remember_channel(self, key, cid):
+        if self.cfg.get("api_key") != key:
+            return False
+        previous = valid_channel_id(self.cfg.get("channel_id"))
+        if previous and previous != cid:
+            self.cfg.pop("field_labels", None)
+            self.cfg.pop("name_mapping", None)
+            if self.mapping_window is not None:
+                self.root.after(0, self.mapping_window.destroy)
+        self.cfg["channel_id"] = cid
+        self.cfg["verified_channel_id"] = cid
+        self.actual_channel_id = cid
+        try:
+            save_config(self.cfg)
+        except OSError:
+            self.channel_note = "Canal identificat; no s'ha pogut desar la configuració."
+        return True
+
+    def _read_labels(self, key, cid):
+        try:
+            labels = public_field_labels(cid)
+        except (requests.RequestException, ValueError, TypeError, AttributeError):
+            if self.cfg.get("api_key") == key:
+                self.channel_note = f"Canal {cid}: camps no accessibles. Assigna Field 1–8."
+            return
+        if self.cfg.get("api_key") != key:
+            return
+        self.cfg["field_labels"] = labels
+        self.channel_note = f"Canal ThingSpeak {cid} · camps carregats automàticament."
+        try:
+            save_config(self.cfg)
+        except OSError:
+            self.channel_note = f"Canal {cid} · camps carregats, però no s'han pogut desar."
+
+    def _initialize_channel(self, interval):
+        key = self.cfg.get("api_key", "")
+        cid = valid_channel_id(self.cfg.get("verified_channel_id"))
+        if not key:
+            return
+        if not cid:
+            self.channel_note = "Identificant el canal automàticament..."
+            self.ui("Configurant ThingSpeak", "Identificant el canal amb la Write API Key.")
+            remaining = interval - (time.monotonic() - self.last_attempt)
+            if remaining > 0 and self.stop_event.wait(remaining):
+                return
+            if self.stop_event.is_set() or self.cfg.get("api_key") != key:
+                return
+            self.last_attempt = time.monotonic()
+            try:
+                cid = identify_channel(key)
+            except (requests.RequestException, ValueError, TypeError, AttributeError):
+                if self.cfg.get("api_key") == key:
+                    self.channel_note = "No s'ha pogut identificar el canal. Revisa la clau o reinicia el pont."
+                return
+            if not self._remember_channel(key, cid):
+                return
+        self.actual_channel_id = cid
+        if not self.stop_event.is_set():
+            self._read_labels(key, cid)
+
     def run_gateway(self) -> None:
-        last_attempt = float("-inf")
+        if not hasattr(self, "last_attempt"):
+            self.last_attempt = float("-inf")
         try:
             interval = max(DEFAULT_INTERVAL, int(self.cfg.get("interval", DEFAULT_INTERVAL)))
         except (ValueError, TypeError):
             interval = DEFAULT_INTERVAL
+        self._initialize_channel(interval)
         self.rejected_frames = 0
         self.last_received_line = ""
         while not self.stop_event.is_set():
@@ -703,10 +774,11 @@ class GatewayApp:
                         if not fields:
                             self.ui("Rebent dades per noms", "Esperant lectures dels sensors assignats.")
                             continue
-                        if now - last_attempt < interval:
+                        if now - self.last_attempt < interval:
                             continue
-                        last_attempt = now
-                        payload = {"api_key":self.cfg["api_key"], **fields}
+                        self.last_attempt = now
+                        key = self.cfg["api_key"]
+                        payload = {"api_key":key, **fields}
                         values = list(fields.values())
                         line = ", ".join(f"{batch.mapping[k]}:{fields['field'+k]}" for k in batch.mapping)
                         batch.clear()
@@ -727,6 +799,8 @@ class GatewayApp:
                                 except (ValueError, TypeError, AttributeError):
                                     actual_channel = ""
                                 if re.fullmatch(r"[1-9][0-9]{0,11}",actual_channel):
+                                    if not self.cfg.get("verified_channel_id") and self._remember_channel(key, actual_channel):
+                                        self._read_labels(key, actual_channel)
                                     self.actual_channel_id = actual_channel
                                 self.last_sent_line = line
                                 self.last_entry_id = str(entry_id)

@@ -110,6 +110,7 @@ class GatewayTests(unittest.TestCase):
     def test_reconnect_after_unplug_and_port_change(self):
         app = gateway.GatewayApp.__new__(gateway.GatewayApp)
         app.stop_event = threading.Event()
+        app._initialize_channel = MagicMock()
         app.cfg = {"api_key": "TEST", "interval": 15, "name_mapping":{"1":"PM1.0","2":"PM2.5","3":"PM10"}}
         app.last_raw_response = app.last_sent_line = app.last_entry_id = ""
         app.ui = MagicMock()
@@ -158,6 +159,54 @@ class GatewayTests(unittest.TestCase):
         batch.configure({"1":"Temperatura"})
         self.assertEqual(batch.ingest("Temperatura","25",126), {"field1":"25"})
 
+    def test_status_only_identification(self):
+        response = MagicMock()
+        response.json.return_value = {"entry_id": 25, "channel_id": 3525716}
+        with patch.object(gateway.requests,"post",return_value=response) as post:
+            self.assertEqual(gateway.identify_channel("TEST"),"3525716")
+            payload=post.call_args.kwargs["data"]
+            self.assertEqual(set(payload), {"api_key","status"})
+            self.assertEqual(payload["api_key"],"TEST")
+
+    def test_identification_rejected(self):
+        response=MagicMock()
+        response.json.return_value=0
+        with patch.object(gateway.requests,"post",return_value=response):
+            with self.assertRaises(ValueError):
+                gateway.identify_channel("TEST")
+
+    def test_public_labels(self):
+        response=MagicMock()
+        response.json.return_value={"channel":{"id":3525716,"field1":"Temperatura","field2":"Humitat"}}
+        with patch.object(gateway.requests,"get",return_value=response) as get:
+            labels=gateway.public_field_labels("3525716")
+            self.assertEqual(labels["field1"],"Temperatura")
+            self.assertEqual(labels["field2"],"Humitat")
+            self.assertEqual(labels["field8"],"")
+            self.assertEqual(get.call_args.kwargs["params"],{"results":0})
+
+    def test_initialization_once(self):
+        app=gateway.GatewayApp.__new__(gateway.GatewayApp)
+        app.cfg={"api_key":"TEST"}
+        app.stop_event=threading.Event()
+        app.last_attempt=float("-inf")
+        app.ui=MagicMock()
+        app._read_labels=MagicMock()
+        with patch.object(gateway,"identify_channel",return_value="3525716") as identify, patch.object(gateway,"save_config"):
+            app._initialize_channel(15)
+            app._initialize_channel(15)
+        identify.assert_called_once_with("TEST")
+        self.assertEqual(app.cfg["verified_channel_id"],"3525716")
+        self.assertGreater(app.last_attempt,0)
+        self.assertEqual(app._read_labels.call_count,2)
+
+    def test_private_channel_fallback(self):
+        app=gateway.GatewayApp.__new__(gateway.GatewayApp)
+        app.cfg={"api_key":"TEST","verified_channel_id":"3525716"}
+        with patch.object(gateway,"public_field_labels",side_effect=gateway.requests.HTTPError("private")):
+            app._read_labels("TEST","3525716")
+        self.assertIn("Field 1",app.channel_note)
+
     def test_config_store_and_load(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -201,6 +250,7 @@ class GatewayTests(unittest.TestCase):
     def test_send_fields_to_thingspeak(self):
         app = gateway.GatewayApp.__new__(gateway.GatewayApp)
         app.stop_event = threading.Event()
+        app._initialize_channel = MagicMock()
         app.cfg = {"api_key": "EXAMPLE-NOT-REAL", "interval": 15, "name_mapping":{"1":"Temperatura","3":"PM2.5","8":"Humitat"}}
         app.last_raw_response = ""
         app.last_sent_line = ""

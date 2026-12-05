@@ -6,14 +6,16 @@ Aplicació Windows que connecta una BBC micro:bit per USB/sèrie amb ThingSpeak.
 
 > **Estat del codi:** reconstrucció funcional de la versió 5.1.4 a partir del bytecode CPython 3.12 de l'EXE original. El fitxer Python original no s'ha recuperat literalment i el binari resultant no es considera idèntic al distribuït. Vegeu [la traçabilitat tècnica](docs/RECONSTRUCCIO.md).
 
-## Versió 5.1.8 NOMS beta
+## Versió 5.1.9 NOMS beta
 
 Edició exclusiva per a lectures amb nom (serial.writeValue). No envia CSV.
 Obre **Emparellament de camps** i assigna cada sensor detectat a Field 1–8.
 Els canvis es desen automàticament en una configuració independent de la 5.1.7.
-Opcionalment, introdueix l'ID del canal públic per veure els noms dels camps de ThingSpeak.
-No es consulta ni publica la Write API Key. La correspondència amb el canal d'escriptura
-s'ha de verificar manualment. Els canals privats poden continuar usant Field 1–8.
+Només cal la Write API Key. El primer cop s'envia un estat sense valors de sensors
+per identificar el canal; es desa l'ID verificat i s'obtenen els noms públics dels camps.
+No es repeteix l'enviament d'estat si ja s'ha identificat el canal amb la clau actual.
+Es manté l'interval mínim de 15 s després de l'intent. Els canals privats poden continuar
+usant Field 1–8. Si falla la identificació, es pot reintentar amb Reinicia pont.
 Manté pausa/reprèn, detecció USB, reconnexió i verificació d'entrada de ThingSpeak.
 La versió 5.1.7 continua disponible per a CSV.
 Beta reconstruïda sense el logotip institucional original; pendent de prova física.
