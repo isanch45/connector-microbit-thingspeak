@@ -25,8 +25,8 @@ import requests
 import serial
 from serial.tools import list_ports
 
-APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.5 (beta)"
-APP_VERSION = "5.1.5-beta"
+APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.6 (beta)"
+APP_VERSION = "5.1.6-beta"
 PROJECT_NAME = "Estació Meteorològica en Xarxa"
 AUTHOR = "Ignasi Sánchez Rodríguez"
 PROGRAM_NAME = "Mentoria 4.0"
@@ -148,7 +148,7 @@ def is_numeric(text: str) -> bool:
         return False
 
 
-def parse_frame(raw: bytes, expected_fields: int = 0, require_crc: bool = False):
+def parse_frame(raw: bytes, expected_fields: int = 0):
     """Legacy numeric CSV, optional label, or @CSV*CRC16 (CCITT-FALSE)."""
     if len(raw) > MAX_LINE or not raw.endswith(b"\n"):
         raise ValueError("Línia incompleta o massa llarga")
@@ -164,7 +164,7 @@ def parse_frame(raw: bytes, expected_fields: int = 0, require_crc: bool = False)
             raise ValueError("Checksum absent o mal format")
         if binascii.crc_hqx(body.encode("utf-8"), 0xFFFF) != int(checksum, 16):
             raise ValueError("Checksum incorrecte")
-    elif require_crc or "*" in line or "@" in line:
+    elif "*" in line or "@" in line:
         raise ValueError("Trama protegida incompleta")
     parts = [x.strip() for x in body.split(",")]
     if parts and LABEL.fullmatch(parts[0]) and not is_numeric(parts[0]):
@@ -325,10 +325,7 @@ class GatewayApp:
         if count is None:
             return
         self.cfg["expected_fields"] = count
-        self.cfg["require_crc"] = messagebox.askyesno(
-            APP_NAME, "Exigir checksum CRC16? Només activa-ho amb programes compatibles.",
-            parent=self.root,
-        )
+        self.cfg.pop("require_crc", None)
         save_config(self.cfg)
         self.restart_gateway()
 
@@ -475,7 +472,6 @@ class GatewayApp:
             expected = expected if 0 <= expected <= 8 else 0
         except (ValueError, TypeError):
             expected = 0
-        require_crc = self.cfg.get("require_crc") is True
         self.rejected_frames = 0
         self.last_received_line = ""
         while not self.stop_event.is_set():
@@ -506,7 +502,7 @@ class GatewayApp:
                         warned = True
                     for frame in frames:
                         try:
-                            line, values = parse_frame(frame, expected, require_crc)
+                            line, values = parse_frame(frame, expected)
                         except ValueError as exc:
                             self.rejected_frames += 1
                             self.ui("Trama descartada", str(exc))

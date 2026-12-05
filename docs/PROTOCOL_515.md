@@ -1,4 +1,4 @@
-# Protocol de la 5.1.5 beta
+# Protocol de la 5.1.6 beta
 
 ## Compatibilitat
 El connector manté CSV de 1–8 valors numèrics, amb etiqueta inicial opcional
@@ -12,8 +12,8 @@ i CCCC són quatre dígits hexadecimals del CRC-16/CCITT-FALSE:
 polinomi 0x1021, inicial 0xFFFF, sense reflexió ni XOR final, sobre bytes UTF-8
 del COS exclusivament. Vector de prova estàndard 123456789: 29B1.
 Cal emetre tota la trama en una única operació i acabar amb LF.
-Activa l'opció Exigir checksum del botó Camps només quan la micro:bit emeti
-aquest format. Sense aquesta opció, el connector també admet CSV antic.
+A partir de la 5.1.6 no cal activar cap opció: el CSV normal sempre s'admet.
+Les trames protegides antigues es mantenen per compatibilitat.
 El CRC detecta errors accidentals, no és una garantia criptogràfica.
 
 Exemple MakeCode (cos ASCII amb valors numèrics):

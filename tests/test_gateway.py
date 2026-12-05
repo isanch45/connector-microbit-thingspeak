@@ -86,10 +86,11 @@ class GatewayTests(unittest.TestCase):
         body = b"14,21,21"
         crc = binascii.crc_hqx(body, 0xffff)
         raw = b"@" + body + f"*{crc:04X}\n".encode()
-        self.assertEqual(gateway.parse_frame(raw, 3, True)[1], ["14","21","21"])
-        for bad in (raw.replace(b",21,",b",1,"), raw[1:], b"14,21,21\n"):
+        self.assertEqual(gateway.parse_frame(raw, 3)[1], ["14","21","21"])
+        self.assertEqual(gateway.parse_frame(b"14,21,21\n", 3)[1], ["14","21","21"])
+        for bad in (raw.replace(b",21,",b",1,"), raw[1:]):
             with self.assertRaises(ValueError):
-                gateway.parse_frame(bad, 3, True)
+                gateway.parse_frame(bad, 3)
 
     def test_fragmented_line_and_resync(self):
         r = gateway.FrameReader()
@@ -185,7 +186,7 @@ class GatewayTests(unittest.TestCase):
     def test_send_fields_to_thingspeak(self):
         app = gateway.GatewayApp.__new__(gateway.GatewayApp)
         app.stop_event = threading.Event()
-        app.cfg = {"api_key": "EXAMPLE-NOT-REAL", "interval": 15}
+        app.cfg = {"api_key": "EXAMPLE-NOT-REAL", "interval": 15, "require_crc": True}
         app.last_raw_response = ""
         app.last_sent_line = ""
         app.last_entry_id = ""

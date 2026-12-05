@@ -6,16 +6,16 @@ Aplicació Windows que connecta una BBC micro:bit per USB/sèrie amb ThingSpeak.
 
 > **Estat del codi:** reconstrucció funcional de la versió 5.1.4 a partir del bytecode CPython 3.12 de l'EXE original. El fitxer Python original no s'ha recuperat literalment i el binari resultant no es considera idèntic al distribuït. Vegeu [la traçabilitat tècnica](docs/RECONSTRUCCIO.md).
 
-## Versió 5.1.5 beta — prova prèvia a la distribució
+## Versió 5.1.6 beta — prova prèvia a la distribució
 
 - Identificació per USB VID/PID 0D28:0204 (controlador Microsoft o Mbed).
 - Reconnexió automàtica quan es perd el port; cerca cada dos segons.
 - Avís quan el port està connectat però no rep dades durant 45 segons.
 - Després de transferir el programa a MakeCode, obre el menú de descàrrega i prem **Desconnecta**. Mantén el cable USB connectat. WebUSB i el port sèrie poden consumir el mateix búfer de DAPLink.
 - Només es publiquen línies completes acabades en LF, amb 1–8 camps numèrics finits; es descarten trames malmeses, massa llargues i UTF-8 incorrecte.
-- Botó **Camps**: fixa opcionalment el nombre de camps esperats i exigeix CRC16 si el programa de la placa és compatible.
+- Botó **Camps**: fixa opcionalment el nombre de camps esperats sense exigir checksum.
 - Es descarta la primera línia després d'obrir el port per evitar començar a mitja trama. L'interval mínim d'enviament es manté.
-- El CSV antic continua funcionant, però una pèrdua de dígits que doni un CSV numèric vàlid no és detectable sense checksum. Consulta [protocol protegit](docs/PROTOCOL_515.md).
+- El CSV antic continua funcionant, però una pèrdua de dígits que doni un CSV numèric vàlid no és detectable sense checksum. El connector accepta també el format protegit antic si la placa ja l'emet, però no l'exigeix mai. Consulta [protocol CSV](docs/PROTOCOL_515.md).
 
 **Beta:** executable de prova reconstruït, no substitueix automàticament el distribuït. Cal validar maquinari, reconnectar físicament i confirmar lectures reals abans de publicar una versió estable. No s'ha recuperat el logotip institucional original.
 
