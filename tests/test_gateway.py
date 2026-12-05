@@ -1,5 +1,6 @@
 """Tests unitaris sense micro:bit ni Internet: verificació de la reconstrucció."""
 import json
+import binascii
 import os
 import sys
 import tempfile
@@ -34,7 +35,7 @@ class GatewayTests(unittest.TestCase):
         with patch.object(gateway.list_ports, "comports", return_value=ports):
             self.assertEqual(gateway.find_microbit_port(), "COM7")
 
-    def test_single_port_fallback(self):
+    def test_unrelated_single_port_is_not_selected(self):
         p = SimpleNamespace(
             description="Another device",
             manufacturer="?",
@@ -43,10 +44,102 @@ class GatewayTests(unittest.TestCase):
             device="COM5",
         )
         with patch.object(gateway.list_ports, "comports", return_value=[p]):
-            self.assertEqual(gateway.find_microbit_port(), "COM5")
+            self.assertIsNone(gateway.find_microbit_port())
 
     def test_no_serial_devices(self):
         with patch.object(gateway.list_ports, "comports", return_value=[]):
+            self.assertIsNone(gateway.find_microbit_port())
+
+    def test_generic_microsoft_driver(self):
+        p = SimpleNamespace(device="COM3", description="Dispositivo serie USB",
+                            manufacturer="Microsoft", vid=0x0D28, pid=0x0204)
+        other = SimpleNamespace(device="COM2", description="mbed unrelated",
+                                vid=0x1234, pid=0x5678)
+        with patch.object(gateway.list_ports, "comports", return_value=[other, p]):
+            self.assertEqual(gateway.find_microbit_port(), "COM3")
+
+    def test_hardware_id_fallback(self):
+        for hwid in ("USB VID:PID=0D28:0204 SER=XYZ", "USB\\VID_0D28&PID_0204"):
+            p = SimpleNamespace(device="COM9", hwid=hwid)
+            with patch.object(gateway.list_ports, "comports", return_value=[p]):
+                self.assertEqual(gateway.find_microbit_port(), "COM9")
+
+    def test_csv_compatibility(self):
+        for raw, expected in [(b"23,157,623\r\n", ["23","157","623"]),
+                              (b"HORT,-5.2,0,1e2\r\n", ["-5.2","0","1e2"]),
+                              (b"0,1,2,3,4,5,6,7\n", list("01234567")),
+                              (b"8,17,19       \r\n", ["8","17","19"])]:
+            self.assertEqual(gateway.parse_frame(raw)[1], expected)
+
+    def test_invalid_csv(self):
+        for raw in (b"2,3'.35\n", b"2,,35\n", b"8,16,19", b"1,NaN\n",
+                    b"1,inf\n", b"1,2,3,4,5,6,7,8,9\n",
+                    b"1,2,\xff\n", b"2,3,4 5,6,7\n"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                gateway.parse_frame(raw)
+
+    def test_expected_count(self):
+        with self.assertRaises(ValueError):
+            gateway.parse_frame(b"917,19\n", expected_fields=3)
+
+    def test_crc_and_corruption(self):
+        body = b"14,21,21"
+        crc = binascii.crc_hqx(body, 0xffff)
+        raw = b"@" + body + f"*{crc:04X}\n".encode()
+        self.assertEqual(gateway.parse_frame(raw, 3, True)[1], ["14","21","21"])
+        for bad in (raw.replace(b",21,",b",1,"), raw[1:], b"14,21,21\n"):
+            with self.assertRaises(ValueError):
+                gateway.parse_frame(bad, 3, True)
+
+    def test_fragmented_line_and_resync(self):
+        r = gateway.FrameReader()
+        self.assertEqual(r.feed(b"stale\n14,", 0)[0], [])
+        self.assertEqual(r.feed(b"21,21\r", 0.1)[0], [])
+        self.assertEqual(r.feed(b"\n", 0.2)[0], [b"14,21,21\r\n"])
+        self.assertEqual(r.feed(b"8,1", 1)[0], [])
+        self.assertEqual(r.feed(b"", 4), ([], 1))
+        self.assertEqual(r.feed(b"9\n10,17,20\n", 5)[0], [b"10,17,20\n"])
+
+    def test_oversize_resync(self):
+        r = gateway.FrameReader()
+        r.feed(b"start\n", 0)
+        self.assertEqual(r.feed(b"x"*513, 1), ([], 1))
+        self.assertEqual(r.feed(b"end\n1,2,3\n", 1.1)[0], [b"1,2,3\n"])
+
+    def test_reconnect_after_unplug_and_port_change(self):
+        app = gateway.GatewayApp.__new__(gateway.GatewayApp)
+        app.stop_event = threading.Event()
+        app.cfg = {"api_key": "TEST", "interval": 15}
+        app.last_raw_response = app.last_sent_line = app.last_entry_id = ""
+        app.ui = MagicMock()
+        first, second = MagicMock(), MagicMock()
+        first.is_open = second.is_open = True
+        first.readline.side_effect = gateway.serial.SerialException("disconnected")
+        def receive(*args):
+            app.stop_event.set()
+            return b"SYNC\n14,21,21\r\n"
+        second.readline.side_effect = receive
+        result = MagicMock()
+        result.ok = True
+        result.text = '{"entry_id": 45}'
+        result.json.return_value = {"entry_id": 45}
+        with (
+            patch.object(gateway, "find_microbit_port", side_effect=[None, "COM3", "COM9"]),
+            patch.object(gateway.serial, "Serial", side_effect=[first, second]) as opened,
+            patch.object(gateway.requests, "post", return_value=result) as post,
+            patch.object(gateway, "RETRY_DELAY", 0),
+        ):
+            app.run_gateway()
+        self.assertEqual([x.args[0] for x in opened.call_args_list], ["COM3", "COM9"])
+        self.assertTrue(first.close.called)
+        self.assertTrue(second.close.called)
+        post.assert_called_once()
+        self.assertEqual(app.last_entry_id, "45")
+
+    def test_wrong_known_usb_not_selected(self):
+        p = SimpleNamespace(device="COM9", description="mbed unrelated",
+                            vid=0x1234, pid=0x5678)
+        with patch.object(gateway.list_ports, "comports", return_value=[p]):
             self.assertIsNone(gateway.find_microbit_port())
 
     def test_config_store_and_load(self):
@@ -102,9 +195,9 @@ class GatewayTests(unittest.TestCase):
         fake_serial = MagicMock()
         fake_serial.is_open = True
 
-        def first_readline():
+        def first_readline(*args):
             app.stop_event.set()
-            return b"HORT,23,157,623\r\n"
+            return b"SYNC\nHORT,23,157,623\r\n"
 
         fake_serial.readline.side_effect = first_readline
         response = MagicMock()

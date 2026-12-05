@@ -10,6 +10,9 @@
 from __future__ import annotations
 
 import json
+import binascii
+import math
+import re
 import os
 import sys
 import threading
@@ -22,8 +25,8 @@ import requests
 import serial
 from serial.tools import list_ports
 
-APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.4"
-APP_VERSION = "5.1.4"
+APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.5 (beta)"
+APP_VERSION = "5.1.5-beta"
 PROJECT_NAME = "Estació Meteorològica en Xarxa"
 AUTHOR = "Ignasi Sánchez Rodríguez"
 PROGRAM_NAME = "Mentoria 4.0"
@@ -41,6 +44,11 @@ PORTABLE_CONFIG_FILE = "microbit_thingspeak_portable.json"
 APP_CONFIG_FOLDER = "Microbit-ThingSpeak-Gateway"
 BAUD = 115200
 DEFAULT_INTERVAL = 15
+MAX_LINE = 512
+PARTIAL_TIMEOUT = 2.0
+SILENCE_WARNING = 45.0
+RETRY_DELAY = 2.0
+WEBUSB_HINT = "A MakeCode: fletxa al costat de Transfereix > Desconnecta. No treguis el cable USB."
 
 
 def app_dir() -> str:
@@ -110,40 +118,119 @@ def save_config(cfg: dict) -> None:
 
 
 def find_microbit_port() -> str | None:
-    """Busca el port sèrie de la micro:bit, o l'únic port si només n'hi ha un."""
+    """Identify micro:bit by USB hardware ID, regardless of driver language."""
     ports = list(list_ports.comports())
-    keywords = ("micro:bit", "microbit", "cmsis-dap", "mbed")
     for port in ports:
-        text = " ".join(
-            str(value or "")
-            for value in (
-                port.description,
-                port.manufacturer,
-                port.product,
-                port.hwid,
-            )
-        ).lower()
-        if any(key in text for key in keywords):
+        hwid = str(getattr(port, "hwid", "") or "").upper()
+        if (getattr(port, "vid", None), getattr(port, "pid", None)) == (0x0D28, 0x0204):
             return port.device
-    if len(ports) == 1:
-        return ports[0].device
+        if re.search(r"(?:VID:PID=0D28:0204|VID_0D28&PID_0204)(?![0-9A-F])", hwid):
+            return port.device
+    for port in ports:
+        if getattr(port, "vid", None) is not None and getattr(port, "pid", None) is not None:
+            continue
+        text = " ".join(str(getattr(port, attr, "") or "") for attr in
+                        ("description", "manufacturer", "product", "hwid")).lower()
+        if any(key in text for key in ("micro:bit", "microbit", "cmsis-dap", "mbed")):
+            return port.device
+    # Do not silently select an unrelated serial device.
     return None
+
+
+NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
+LABEL = re.compile(r"[^\W\d_][\w .-]{0,63}\Z", re.UNICODE)
+
+
+def is_numeric(text: str) -> bool:
+    try:
+        return bool(NUMBER.fullmatch(text)) and math.isfinite(float(text))
+    except (ValueError, OverflowError):
+        return False
+
+
+def parse_frame(raw: bytes, expected_fields: int = 0, require_crc: bool = False):
+    """Legacy numeric CSV, optional label, or @CSV*CRC16 (CCITT-FALSE)."""
+    if len(raw) > MAX_LINE or not raw.endswith(b"\n"):
+        raise ValueError("Línia incompleta o massa llarga")
+    try:
+        line = raw.decode("utf-8", errors="strict").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError("UTF-8 incorrecte") from exc
+    protected = line.startswith("@")
+    body = line
+    if protected:
+        body, sep, checksum = line[1:].rpartition("*")
+        if not sep or not re.fullmatch(r"[0-9A-Fa-f]{4}", checksum):
+            raise ValueError("Checksum absent o mal format")
+        if binascii.crc_hqx(body.encode("utf-8"), 0xFFFF) != int(checksum, 16):
+            raise ValueError("Checksum incorrecte")
+    elif require_crc or "*" in line or "@" in line:
+        raise ValueError("Trama protegida incompleta")
+    parts = [x.strip() for x in body.split(",")]
+    if parts and LABEL.fullmatch(parts[0]) and not is_numeric(parts[0]):
+        parts = parts[1:]
+    if not 1 <= len(parts) <= 8 or not all(is_numeric(x) for x in parts):
+        raise ValueError("CSV no numèric o camps buits")
+    if expected_fields and len(parts) != expected_fields:
+        raise ValueError(f"S'esperaven {expected_fields} camps")
+    return line, parts
+
+
+class FrameReader:
+    """Bounded newline framing; never publish partial lines after timeout."""
+    def __init__(self):
+        self.pending = b""
+        self.last_chunk = 0.0
+        self.resync = True  # opening mid-frame: discard up to the first newline
+
+    def feed(self, chunk: bytes, now: float):
+        frames = []
+        rejected = 0
+        if self.pending and now - self.last_chunk >= PARTIAL_TIMEOUT:
+            self.pending = b""
+            self.resync = True
+            rejected += 1
+        if not chunk:
+            return frames, rejected
+        self.last_chunk = now
+        parts = chunk.split(b"\n")
+        for i, part in enumerate(parts):
+            if i < len(parts) - 1:
+                part += b"\n"
+            elif not part:
+                continue
+            if self.resync:
+                if part.endswith(b"\n"):
+                    self.resync = False
+                continue
+            self.pending += part
+            if len(self.pending) > MAX_LINE:
+                self.pending = b""
+                self.resync = not part.endswith(b"\n")
+                rejected += 1
+            elif part.endswith(b"\n"):
+                frames.append(self.pending)
+                self.pending = b""
+        return frames, rejected
 
 
 class GatewayApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         root.title(APP_NAME)
-        root.geometry("650x350")
+        root.geometry("650x400")
         root.resizable(False, False)
 
         self.cfg = load_config()
         self.stop_event = threading.Event()
         self.worker: threading.Thread | None = None
+        self.closing = False
         self.ser: serial.Serial | None = None
         self.last_raw_response = ""
         self.last_sent_line = ""
         self.last_entry_id = ""
+        self.last_received_line = ""
+        self.rejected_frames = 0
 
         frame = ttk.Frame(root, padding=18)
         frame.pack(fill="both", expand=True)
@@ -168,7 +255,8 @@ class GatewayApp:
             box, textvariable=self.detail_var, wraplength=500
         ).pack(anchor="w", pady=(8, 0))
 
-        ttk.Separator(frame).pack(fill="x", pady=14)
+        ttk.Label(frame, text=WEBUSB_HINT, wraplength=590).pack(anchor="w", pady=(10, 0))
+        ttk.Separator(frame).pack(fill="x", pady=10)
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x")
         ttk.Button(
@@ -177,6 +265,7 @@ class GatewayApp:
         ttk.Button(
             buttons, text="Canvia API Key", command=self.change_api_key
         ).pack(side="left", padx=8)
+        ttk.Button(buttons, text="Camps", command=self.change_fields).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="Debug", command=self.show_debug).pack(
             side="left"
         )
@@ -227,6 +316,22 @@ class GatewayApp:
             save_config(self.cfg)
             messagebox.showinfo(APP_NAME, "API Key guardada.")
             self.restart_gateway()
+
+    def change_fields(self) -> None:
+        count = simpledialog.askinteger(
+            APP_NAME, "Nombre de camps esperats (0 = automàtic, 1–8 = fix):",
+            minvalue=0, maxvalue=8, initialvalue=self.cfg.get("expected_fields", 0),
+            parent=self.root,
+        )
+        if count is None:
+            return
+        self.cfg["expected_fields"] = count
+        self.cfg["require_crc"] = messagebox.askyesno(
+            APP_NAME, "Exigir checksum CRC16? Només activa-ho amb programes compatibles.",
+            parent=self.root,
+        )
+        save_config(self.cfg)
+        self.restart_gateway()
 
     def show_about(self) -> None:
         win = tk.Toplevel(self.root)
@@ -302,7 +407,9 @@ class GatewayApp:
             f"Baud rate: {BAUD}\n"
             f"Interval mínim: {self.cfg.get('interval', DEFAULT_INTERVAL)} s"
             "\n\nÚltima línia rebuda:\n"
-            f"{self.last_sent_line or '(cap)'}"
+            f"{self.last_received_line or '(cap)'}"
+            f"\nTrames rebutjades: {self.rejected_frames}\n"
+            f"Última línia enviada: {self.last_sent_line or '(cap)'}"
             "\n\nÚltim entry_id:\n"
             f"{self.last_entry_id or '(cap)'}"
             "\n\nResposta completa de ThingSpeak (JSON):\n"
@@ -321,11 +428,23 @@ class GatewayApp:
             if detail is not None:
                 self.detail_var.set(detail)
 
-        self.root.after(0, apply)
+        if not self.closing:
+            try:
+                self.root.after(0, apply)
+            except (RuntimeError, tk.TclError):
+                pass
 
     def restart_gateway(self) -> None:
         self.stop_gateway()
-        self.root.after(500, self.start_gateway)
+        self.root.after(500, self._restart_when_stopped)
+
+    def _restart_when_stopped(self) -> None:
+        if self.closing:
+            return
+        if self.worker and self.worker.is_alive():
+            self.root.after(250, self._restart_when_stopped)
+        else:
+            self.start_gateway()
 
     def start_gateway(self) -> None:
         if self.worker and self.worker.is_alive():
@@ -346,111 +465,123 @@ class GatewayApp:
             pass
 
     def run_gateway(self) -> None:
-        self.ui("Buscant micro:bit...", "Connecta la micro:bit per USB.")
-        port = find_microbit_port()
-        if not port:
-            self.ui(
-                "No s'ha trobat cap micro:bit",
-                "Connecta-la per USB i prem 'Reinicia pont'.",
-            )
-            return
+        last_attempt = float("-inf")
         try:
-            self.ser = serial.Serial(port, BAUD, timeout=1)
-            time.sleep(1.5)
-            self.ui("✅ Connectat", f"Micro:bit detectada a {port}. Esperant dades...")
-        except Exception as exc:
-            self.ui("Error obrint la micro:bit", str(exc))
-            return
-
-        last_send = 0.0
-        interval = max(
-            DEFAULT_INTERVAL, int(self.cfg.get("interval", DEFAULT_INTERVAL))
-        )
+            interval = max(DEFAULT_INTERVAL, int(self.cfg.get("interval", DEFAULT_INTERVAL)))
+        except (ValueError, TypeError):
+            interval = DEFAULT_INTERVAL
+        try:
+            expected = int(self.cfg.get("expected_fields", 0))
+            expected = expected if 0 <= expected <= 8 else 0
+        except (ValueError, TypeError):
+            expected = 0
+        require_crc = self.cfg.get("require_crc") is True
+        self.rejected_frames = 0
+        self.last_received_line = ""
         while not self.stop_event.is_set():
+            self.ui("Buscant micro:bit...", "Connecta-la per USB. " + WEBUSB_HINT)
             try:
-                raw = self.ser.readline()
-                if not raw:
+                port = find_microbit_port()
+                if not port:
+                    self.stop_event.wait(RETRY_DELAY)
                     continue
-                line = raw.decode("utf-8", errors="ignore").strip()
-                if not line:
-                    continue
-                parts = [x.strip() for x in line.split(",")]
-                if time.time() - last_send < interval:
-                    continue
-
-                start = 0
-                if parts and not self.is_number(parts[0]):
-                    start = 1
-                values = parts[start : start + 8]
-                if not values:
-                    continue
-
-                payload = {"api_key": self.cfg["api_key"]}
-                for i, value in enumerate(values, start=1):
-                    payload[f"field{i}"] = value
-
-                response = requests.post(
-                    "https://api.thingspeak.com/update.json",
-                    data=payload,
-                    timeout=10,
-                )
-                response_text = response.text.strip()
-                self.last_raw_response = response_text
-                self.last_sent_line = line
-
-                if response.ok and response_text not in ("", "0"):
-                    last_send = time.time()
-                    try:
-                        entry_id = str(response.json().get("entry_id", ""))
-                    except Exception:
-                        entry_id = response_text
-                    self.last_entry_id = entry_id
-                    shown = ", ".join(values)
-                    detail = f"Últim valor enviat: {shown}"
-                    if entry_id:
-                        detail += f" · Entrada {entry_id}"
-                    self.ui("✅ Enviant a ThingSpeak", detail)
-                else:
-                    self.ui(
-                        "ThingSpeak ha rebutjat l'enviament",
-                        "Revisa la connexió o la Write API Key.",
-                    )
-            except serial.SerialException:
-                self.ui(
-                    "Micro:bit desconnectada",
-                    "Torna-la a connectar i prem 'Reinicia pont'.",
-                )
-                break
-            except requests.RequestException:
-                self.ui(
-                    "Sense connexió amb ThingSpeak",
-                    "Comprova la connexió a Internet.",
-                )
-                time.sleep(2)
-            except Exception as exc:
-                self.ui("Error", str(exc))
-                time.sleep(2)
-
-        try:
-            if self.ser and self.ser.is_open:
-                self.ser.close()
-        except Exception:
-            pass
+                self.ser = serial.Serial(port, BAUD, timeout=1)
+                self.ser.reset_input_buffer()
+                reader = FrameReader()
+                last_rx = time.monotonic()
+                warned = False
+                self.ui("Connectat", f"Micro:bit a {port}. Esperant dades. " + WEBUSB_HINT)
+                while not self.stop_event.is_set():
+                    raw = self.ser.readline(MAX_LINE + 1)
+                    now = time.monotonic()
+                    frames, dropped = reader.feed(raw, now)
+                    self.rejected_frames += dropped
+                    if dropped:
+                        self.ui("Trama incompleta descartada", WEBUSB_HINT)
+                    if raw:
+                        last_rx = now
+                        warned = False
+                    elif now - last_rx >= SILENCE_WARNING and not warned:
+                        self.ui("Port connectat, sense dades", "Revisa el programa de la placa. " + WEBUSB_HINT)
+                        warned = True
+                    for frame in frames:
+                        try:
+                            line, values = parse_frame(frame, expected, require_crc)
+                        except ValueError as exc:
+                            self.rejected_frames += 1
+                            self.ui("Trama descartada", str(exc) + ". " + WEBUSB_HINT)
+                            continue
+                        self.last_received_line = line
+                        if now - last_attempt < interval:
+                            continue
+                        last_attempt = now
+                        payload = {"api_key": self.cfg["api_key"]}
+                        payload.update({f"field{i}": value for i, value in enumerate(values, 1)})
+                        try:
+                            response = requests.post(
+                                "https://api.thingspeak.com/update.json",
+                                data=payload, timeout=10,
+                            )
+                            response_text = response.text.strip()
+                            self.last_raw_response = response_text
+                            try:
+                                entry_id = int(response.json().get("entry_id", 0))
+                            except (ValueError, TypeError, AttributeError):
+                                entry_id = 0
+                            if response.ok and entry_id > 0:
+                                self.last_sent_line = line
+                                self.last_entry_id = str(entry_id)
+                                self.ui("Enviant a ThingSpeak",
+                                        f"Últim valor enviat: {', '.join(values)} · Entrada {entry_id}")
+                            else:
+                                self.ui("ThingSpeak ha rebutjat l'enviament",
+                                        "Revisa Internet o la Write API Key.")
+                        except requests.RequestException:
+                            self.ui("Sense connexió amb ThingSpeak", "Comprova la connexió a Internet.")
+            except (serial.SerialException, OSError):
+                if not self.stop_event.is_set():
+                    self.ui("Port ocupat o micro:bit desconnectada",
+                            "Reconnexió automàtica. Tanca altres lectors. " + WEBUSB_HINT)
+            finally:
+                try:
+                    if self.ser and self.ser.is_open:
+                        self.ser.close()
+                except Exception:
+                    pass
+                self.ser = None
+            self.stop_event.wait(RETRY_DELAY)
 
     @staticmethod
     def is_number(text: str) -> bool:
-        try:
-            float(text)
-            return True
-        except Exception:
-            return False
+        return is_numeric(text)
 
     def on_close(self) -> None:
+        self.closing = True
         self.stop_gateway()
         self.root.destroy()
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    GatewayApp(root)
-    root.mainloop()
+    mutex = None
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel.CreateMutexW.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        mutex = kernel.CreateMutexW(None, False, "Local\\MeteoescolesConnector515")
+        if mutex and ctypes.get_last_error() == 183:
+            kernel.CloseHandle(mutex)
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showinfo(APP_NAME, "El connector ja està obert.", parent=root)
+            root.destroy()
+            sys.exit(0)
+    try:
+        root = tk.Tk()
+        GatewayApp(root)
+        root.mainloop()
+    finally:
+        if mutex:
+            kernel.CloseHandle(mutex)
