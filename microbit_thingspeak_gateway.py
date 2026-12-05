@@ -25,8 +25,8 @@ import requests
 import serial
 from serial.tools import list_ports
 
-APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.7 (beta)"
-APP_VERSION = "5.1.7-beta"
+APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.8 NOMS (beta)"
+APP_VERSION = "5.1.8-noms-beta"
 PROJECT_NAME = "Estació Meteorològica en Xarxa"
 AUTHOR = "Ignasi Sánchez Rodríguez"
 PROGRAM_NAME = "Mentoria 4.0"
@@ -40,7 +40,7 @@ LICENSE_URL = (
     "inline-files/EUPL%20v1_2%20ES.txt"
 )
 LEGACY_CONFIG_FILE = "microbit_thingspeak_config.json"
-PORTABLE_CONFIG_FILE = "microbit_thingspeak_portable.json"
+PORTABLE_CONFIG_FILE = "microbit_thingspeak_noms_portable.json"
 APP_CONFIG_FOLDER = "Microbit-ThingSpeak-Gateway"
 BAUD = 115200
 DEFAULT_INTERVAL = 15
@@ -48,7 +48,7 @@ MAX_LINE = 512
 PARTIAL_TIMEOUT = 2.0
 SILENCE_WARNING = 45.0
 RETRY_DELAY = 2.0
-GUIDE_URL = "https://isanch45.github.io/microbit-thingspeak-pwa/guia-webusb.html"
+GUIDE_URL = "https://makecode.microbit.org/device/usb/webusb"
 WEBUSB_HINT = "A MakeCode: fletxa al costat de Transfereix > Desconnecta. No treguis el cable USB."
 
 
@@ -67,7 +67,8 @@ def appdata_dir() -> str:
     return os.path.join(base, APP_CONFIG_FOLDER)
 
 
-USER_CONFIG_PATH = os.path.join(appdata_dir(), "config.json")
+SHARED_CONFIG_PATH = os.path.join(appdata_dir(), "config.json")
+USER_CONFIG_PATH = os.path.join(appdata_dir(), "config-noms.json")
 LEGACY_CONFIG_PATH = os.path.join(app_dir(), LEGACY_CONFIG_FILE)
 PORTABLE_CONFIG_PATH = os.path.join(app_dir(), PORTABLE_CONFIG_FILE)
 
@@ -97,6 +98,11 @@ def load_config() -> dict:
             except OSError:
                 pass
         return cfg
+    # Import only the existing API key and interval, not CSV mode or mappings.
+    old = read_config_file(SHARED_CONFIG_PATH) or {}
+    for key in ("api_key", "interval"):
+        if key in old:
+            cfg[key] = old[key]
     return cfg
 
 
@@ -267,7 +273,7 @@ class GatewayApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         root.title(APP_NAME)
-        root.geometry("760x370")
+        root.geometry("800x350")
         root.resizable(False, False)
 
         self.cfg = load_config()
@@ -281,7 +287,9 @@ class GatewayApp:
         self.last_entry_id = ""
         self.last_received_line = ""
         self.rejected_frames = 0
-        self.detected_names = set(normalize_mapping(self.cfg.get("name_mapping")).values())
+        self.detected_names = set()
+        self.mapping_window = None
+        self.actual_channel_id = ""
         self.names_lock = threading.Lock()
 
         frame = ttk.Frame(root, padding=18)
@@ -307,7 +315,7 @@ class GatewayApp:
             box, textvariable=self.detail_var, wraplength=500
         ).pack(anchor="w", pady=(8, 0))
 
-        ttk.Button(frame, text="Com desconnectar MakeCode?", command=lambda: webbrowser.open(GUIDE_URL)).pack(anchor="w", pady=(8, 0))
+        ttk.Button(frame, text="Com desconnectar MakeCode?", command=self.open_guide).pack(anchor="w", pady=(8, 0))
         ttk.Separator(frame).pack(fill="x", pady=10)
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x")
@@ -317,7 +325,7 @@ class GatewayApp:
         ttk.Button(
             buttons, text="Canvia API Key", command=self.change_api_key
         ).pack(side="left", padx=8)
-        ttk.Button(buttons, text="Camps", command=self.change_fields).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Emparellament de camps", command=self.change_fields).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="Debug", command=self.show_debug).pack(
             side="left"
         )
@@ -335,6 +343,11 @@ class GatewayApp:
             root.after(250, self.first_run_setup)
         else:
             root.after(400, self.start_gateway)
+
+    def open_guide(self):
+        from pathlib import Path
+        local = Path(app_dir()) / "guia-webusb.html"
+        webbrowser.open(local.as_uri() if local.exists() else GUIDE_URL)
 
     def first_run_setup(self) -> None:
         key = simpledialog.askstring(
@@ -366,65 +379,118 @@ class GatewayApp:
             parent=self.root,
         )
         if key:
+            if key.strip() != self.cfg.get("api_key"):
+                self.actual_channel_id = ""
+                if self.mapping_window is not None and self.mapping_window.winfo_exists():
+                    self.mapping_window.destroy()
+                for k in ("channel_id","field_labels","name_mapping"):
+                    self.cfg.pop(k,None)
             self.cfg["api_key"] = key.strip()
             save_config(self.cfg)
             messagebox.showinfo(APP_NAME, "API Key guardada.")
             self.restart_gateway()
 
     def change_fields(self) -> None:
+        if self.mapping_window is not None and self.mapping_window.winfo_exists():
+            self.mapping_window.lift()
+            return
         win = tk.Toplevel(self.root)
-        win.title("Emparellament de sensors")
-        win.geometry("540x560")
+        self.mapping_window = win
+        win.title("Emparellament de camps")
+        win.geometry("680x505")
+        win.resizable(False, False)
         frm = ttk.Frame(win, padding=16)
         frm.pack(fill="both", expand=True)
-        mode = tk.StringVar(value=self.cfg.get("data_mode", "csv"))
-        count = tk.StringVar(value=str(self.cfg.get("expected_fields", 0)))
-        fields = normalize_mapping(self.cfg.get("name_mapping"))
-        vars_ = [tk.StringVar(value=fields.get(str(i), "")) for i in range(1, 9)]
-        ttk.Label(frm, text="Format de dades", font=("Segoe UI", 12, "bold")).pack(anchor="w")
-        ttk.Radiobutton(frm, text="Per comes (CSV)", variable=mode, value="csv").pack(anchor="w")
-        ttk.Radiobutton(frm, text="Per noms (serial.writeValue)", variable=mode, value="names").pack(anchor="w")
-        row = ttk.Frame(frm)
-        row.pack(fill="x", pady=6)
-        ttk.Label(row, text="Camps CSV esperats (0 = automàtic):").pack(side="left")
-        ttk.Combobox(row, textvariable=count, values=list(range(9)), state="readonly", width=4).pack(side="right")
-        ttk.Label(frm, text="Assigna els noms detectats als camps de ThingSpeak.").pack(anchor="w", pady=(12, 4))
-        combos = []
-        for i, var in enumerate(vars_, 1):
-            row = ttk.Frame(frm)
-            row.pack(fill="x", pady=3)
-            ttk.Label(row, text=f"Field {i}", width=12).pack(side="left")
-            combo = ttk.Combobox(row, textvariable=var, state="readonly")
-            combo.pack(side="left", fill="x", expand=True)
-            combos.append(combo)
+        ttk.Label(frm, text="Emparellament de camps", font=("Segoe UI", 13, "bold")).pack(anchor="w")
+        info = tk.StringVar(value="Esperant noms de la micro:bit...")
+        ttk.Label(frm, textvariable=info, wraplength=610).pack(anchor="w", pady=(5, 8))
+        channel = ttk.Frame(frm)
+        channel.pack(fill="x", pady=(0, 8))
+        ttk.Label(channel, text="ID del canal (opcional):").pack(side="left")
+        channel_var = tk.StringVar(value=str(self.cfg.get("channel_id", "") or self.actual_channel_id))
+        ttk.Entry(channel, textvariable=channel_var, width=14).pack(side="left", padx=8)
+        labels = [tk.StringVar(value=f"Field {i}") for i in range(1,9)]
+        names = normalize_mapping(self.cfg.get("name_mapping"))
+        vars_ = [tk.StringVar(value=names.get(str(i), "")) for i in range(1,9)]
         note = tk.StringVar(value="Els canvis es desen automàticament.")
-        ttk.Label(frm, textvariable=note, wraplength=480).pack(anchor="w", pady=8)
-        def save(*args):
-            selected = [v.get() for v in vars_ if v.get()]
-            if len(selected) != len(set(selected)):
-                note.set("Cada nom només es pot assignar a un camp.")
-                return
-            self.cfg["data_mode"] = mode.get()
-            self.cfg["expected_fields"] = int(count.get())
-            self.cfg["name_mapping"] = {str(i): v.get() for i, v in enumerate(vars_, 1) if v.get()}
-            self.cfg.pop("require_crc", None)
-            try:
-                save_config(self.cfg)
-                note.set("Canvis desats automàticament.")
-            except OSError:
-                note.set("No s'han pogut desar els canvis.")
-        for v in [mode, count, *vars_]:
-            v.trace_add("write", save)
-        def refresh():
+        def update_labels(data):
             if not win.winfo_exists():
                 return
+            for i, label in enumerate(labels, 1):
+                name = data.get(f"field{i}", "")
+                label.set(f"Field {i} — {name}" if name else f"Field {i}")
+        def load_channel():
+            cid = channel_var.get().strip()
+            if not re.fullmatch(r"[1-9][0-9]{0,11}", cid):
+                note.set("Introdueix l'ID numèric del canal.")
+                return
+            note.set("Consultant els camps públics del canal...")
+            def request():
+                try:
+                    data = requests.get(f"https://api.thingspeak.com/channels/{cid}/feed.json", params={"results":0}, timeout=8)
+                    data.raise_for_status()
+                    result = data.json().get("channel", {})
+                    if str(result.get("id")) != cid:
+                        raise ValueError("ID incorrecte")
+                    def apply():
+                        if not win.winfo_exists(): return
+                        self.cfg["channel_id"] = cid
+                        self.cfg["field_labels"] = {f"field{i}": str(result.get(f"field{i}") or "")[:100] for i in range(1,9)}
+                        update_labels(self.cfg["field_labels"])
+                        try:
+                            save_config(self.cfg)
+                            note.set("Noms de camps carregats. Verifica que sigui el canal de la Write API Key.")
+                        except OSError:
+                            note.set("No s'han pogut desar els noms dels camps.")
+                    self.root.after(0, apply)
+                except (requests.RequestException, ValueError, TypeError):
+                    self.root.after(0, lambda: note.set("No s'han pogut consultar els camps públics. Pots assignar per Field 1–8.") if win.winfo_exists() else None)
+            threading.Thread(target=request, daemon=True).start()
+        ttk.Button(channel, text="Carrega camps", command=load_channel).pack(side="left")
+        update_labels(self.cfg.get("field_labels") or {})
+        table = ttk.Frame(frm)
+        table.pack(fill="x")
+        ttk.Label(table,text="Camp de ThingSpeak",font=("Segoe UI",10,"bold")).grid(row=0,column=0,sticky="w",pady=(0,5))
+        ttk.Label(table,text="Sensor micro:bit",font=("Segoe UI",10,"bold")).grid(row=0,column=1,sticky="w",pady=(0,5))
+        combos = []
+        table.columnconfigure(0,weight=1)
+        table.columnconfigure(1,weight=1)
+        for i,var in enumerate(vars_):
+            ttk.Label(table,textvariable=labels[i],wraplength=275).grid(row=i+1,column=0,sticky="w",pady=4)
+            combo=ttk.Combobox(table,textvariable=var,state="readonly",width=28)
+            combo.grid(row=i+1,column=1,sticky="ew",pady=4)
+            combos.append(combo)
+        ttk.Label(frm,textvariable=note,wraplength=610).pack(anchor="w",pady=10)
+        saving = False
+        def save(index):
+            nonlocal saving
+            if saving: return
+            saving = True
+            chosen = vars_[index].get()
+            if chosen:
+                for j,v in enumerate(vars_):
+                    if j != index and v.get() == chosen:
+                        v.set("")
+            saving = False
+            self.cfg["name_mapping"]={str(i):v.get() for i,v in enumerate(vars_,1) if v.get()}
+            try:
+                save_config(self.cfg)
+                note.set("Emparellament desat automàticament.")
+            except OSError:
+                note.set("No s'ha pogut desar l'emparellament.")
+        for i,v in enumerate(vars_):
+            v.trace_add("write",lambda *args, index=i: save(index))
+        def refresh():
+            if not win.winfo_exists(): return
             with self.names_lock:
-                names = sorted(self.detected_names)
-            for combo in combos:
-                combo.configure(values=["", *names])
-            win.after(700, refresh)
+                detected=sorted(self.detected_names)
+            info.set(f"{len(detected)} sensors detectats: "+", ".join(detected) if detected else "Esperant lectures amb nom (serial.writeValue).")
+            for var,combo in zip(vars_,combos):
+                options=sorted(set(detected)|({var.get()} if var.get() else set()))
+                combo.configure(values=["",*options])
+            win.after(700,refresh)
         refresh()
-        ttk.Button(frm, text="Tanca", command=win.destroy).pack(anchor="e")
+        ttk.Button(frm,text="Tanca",command=win.destroy).pack(anchor="e")
 
     def show_about(self) -> None:
         win = tk.Toplevel(self.root)
@@ -601,7 +667,6 @@ class GatewayApp:
                 self.ser.reset_input_buffer()
                 reader = FrameReader()
                 batch = NamedBatch()
-                active_mode = None
                 last_rx = time.monotonic()
                 warned = False
                 self.ui("Connectat", f"Micro:bit a {port}. Esperant dades...")
@@ -619,50 +684,32 @@ class GatewayApp:
                         self.ui("Port connectat, sense dades", "Esperant dades de la micro:bit.")
                         warned = True
                     for frame in frames:
-                        mode = self.cfg.get("data_mode", "csv")
-                        if mode != active_mode:
-                            batch.clear()
-                            active_mode = mode
                         batch.configure(self.cfg.get("name_mapping", {}))
                         named = parse_named(frame)
-                        if named:
-                            name, value = named
-                            if hasattr(self, "names_lock"):
-                                with self.names_lock:
-                                    if len(self.detected_names) < 64:
-                                        self.detected_names.add(name)
-                            self.last_received_line = f"{name}:{value}"
-                            if mode != "names":
-                                self.ui("Noms de sensors detectats", "Obre Camps per assignar-los.")
-                                continue
-                            fields = batch.ingest(name, value, now)
-                            if not fields:
-                                self.ui("Rebent dades per noms", "Esperant els sensors assignats.")
-                                continue
-                            line = self.last_received_line
-                            values = list(fields.values())
-                        elif mode == "names":
+                        if not named:
+                            self.rejected_frames += 1
+                            self.ui("Format no compatible", "Aquesta versió és per noms. Utilitza serial.writeValue(nom, valor).")
                             continue
-                        else:
-                            try:
-                                expected = int(self.cfg.get("expected_fields", 0))
-                                expected = expected if 0 <= expected <= 8 else 0
-                            except (ValueError, TypeError):
-                                expected = 0
-                            try:
-                                line, values = parse_frame(frame, expected)
-                            except ValueError as exc:
-                                self.rejected_frames += 1
-                                self.ui("Trama descartada", str(exc))
-                                continue
-                            fields = {f"field{i}": value for i, value in enumerate(values, 1)}
-                            self.last_received_line = line
+                        name,value = named
+                        if hasattr(self,"names_lock"):
+                            with self.names_lock:
+                                if len(self.detected_names)<64:
+                                    self.detected_names.add(name)
+                        self.last_received_line = f"{name}:{value}"
+                        if not batch.mapping:
+                            self.ui("Sensors detectats", "Obre Emparellament de camps i assigna els sensors.")
+                            continue
+                        fields = batch.ingest(name,value,now)
+                        if not fields:
+                            self.ui("Rebent dades per noms", "Esperant lectures dels sensors assignats.")
+                            continue
                         if now - last_attempt < interval:
                             continue
                         last_attempt = now
-                        payload = {"api_key": self.cfg["api_key"], **fields}
-                        if mode == "names":
-                            batch.clear()
+                        payload = {"api_key":self.cfg["api_key"], **fields}
+                        values = list(fields.values())
+                        line = ", ".join(f"{batch.mapping[k]}:{fields['field'+k]}" for k in batch.mapping)
+                        batch.clear()
                         try:
                             response = requests.post(
                                 "https://api.thingspeak.com/update.json",
@@ -675,10 +722,16 @@ class GatewayApp:
                             except (ValueError, TypeError, AttributeError):
                                 entry_id = 0
                             if response.ok and entry_id > 0:
+                                try:
+                                    actual_channel = str(response.json().get("channel_id") or "")
+                                except (ValueError, TypeError, AttributeError):
+                                    actual_channel = ""
+                                if re.fullmatch(r"[1-9][0-9]{0,11}",actual_channel):
+                                    self.actual_channel_id = actual_channel
                                 self.last_sent_line = line
                                 self.last_entry_id = str(entry_id)
                                 self.ui("Enviant a ThingSpeak",
-                                        f"Últim valor enviat: {', '.join(values)} · Entrada {entry_id}")
+                                        f"Últim enviament: {line} · Entrada {entry_id}")
                             else:
                                 self.ui("ThingSpeak ha rebutjat l'enviament",
                                         "Revisa Internet o la Write API Key.")

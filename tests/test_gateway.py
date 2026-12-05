@@ -110,7 +110,7 @@ class GatewayTests(unittest.TestCase):
     def test_reconnect_after_unplug_and_port_change(self):
         app = gateway.GatewayApp.__new__(gateway.GatewayApp)
         app.stop_event = threading.Event()
-        app.cfg = {"api_key": "TEST", "interval": 15}
+        app.cfg = {"api_key": "TEST", "interval": 15, "name_mapping":{"1":"PM1.0","2":"PM2.5","3":"PM10"}}
         app.last_raw_response = app.last_sent_line = app.last_entry_id = ""
         app.ui = MagicMock()
         first, second = MagicMock(), MagicMock()
@@ -118,7 +118,7 @@ class GatewayTests(unittest.TestCase):
         first.readline.side_effect = gateway.serial.SerialException("disconnected")
         def receive(*args):
             app.stop_event.set()
-            return b"SYNC\n14,21,21\r\n"
+            return b"SYNC\nPM1.0:14\nPM2.5:21\nPM10:21\r\n"
         second.readline.side_effect = receive
         result = MagicMock()
         result.ok = True
@@ -201,7 +201,7 @@ class GatewayTests(unittest.TestCase):
     def test_send_fields_to_thingspeak(self):
         app = gateway.GatewayApp.__new__(gateway.GatewayApp)
         app.stop_event = threading.Event()
-        app.cfg = {"api_key": "EXAMPLE-NOT-REAL", "interval": 15, "require_crc": True}
+        app.cfg = {"api_key": "EXAMPLE-NOT-REAL", "interval": 15, "name_mapping":{"1":"Temperatura","3":"PM2.5","8":"Humitat"}}
         app.last_raw_response = ""
         app.last_sent_line = ""
         app.last_entry_id = ""
@@ -213,7 +213,7 @@ class GatewayTests(unittest.TestCase):
 
         def first_readline(*args):
             app.stop_event.set()
-            return b"SYNC\nHORT,23,157,623\r\n"
+            return b"SYNC\n23,157,623\r\nTemperatura:23\nPM2.5:21\nHumitat:50\n"
 
         fake_serial.readline.side_effect = first_readline
         response = MagicMock()
@@ -234,8 +234,9 @@ class GatewayTests(unittest.TestCase):
         _, kwargs = post.call_args
         self.assertEqual(kwargs["data"]["api_key"], "EXAMPLE-NOT-REAL")
         self.assertEqual(kwargs["data"]["field1"], "23")
-        self.assertEqual(kwargs["data"]["field2"], "157")
-        self.assertEqual(kwargs["data"]["field3"], "623")
+        self.assertNotIn("field2", kwargs["data"])
+        self.assertEqual(kwargs["data"]["field3"], "21")
+        self.assertEqual(kwargs["data"]["field8"], "50")
         self.assertEqual(app.last_entry_id, "42")
         self.assertTrue(any("Enviant" in status[0] for status in statuses))
         self.assertTrue(fake_serial.close.called)
