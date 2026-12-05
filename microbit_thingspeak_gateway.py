@@ -218,7 +218,7 @@ class GatewayApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         root.title(APP_NAME)
-        root.geometry("650x400")
+        root.geometry("650x350")
         root.resizable(False, False)
 
         self.cfg = load_config()
@@ -255,7 +255,6 @@ class GatewayApp:
             box, textvariable=self.detail_var, wraplength=500
         ).pack(anchor="w", pady=(8, 0))
 
-        ttk.Label(frame, text=WEBUSB_HINT, wraplength=590).pack(anchor="w", pady=(10, 0))
         ttk.Separator(frame).pack(fill="x", pady=10)
         buttons = ttk.Frame(frame)
         buttons.pack(fill="x")
@@ -409,6 +408,7 @@ class GatewayApp:
             "\n\nÚltima línia rebuda:\n"
             f"{self.last_received_line or '(cap)'}"
             f"\nTrames rebutjades: {self.rejected_frames}\n"
+            f"\n{WEBUSB_HINT}\n"
             f"Última línia enviada: {self.last_sent_line or '(cap)'}"
             "\n\nÚltim entry_id:\n"
             f"{self.last_entry_id or '(cap)'}"
@@ -479,7 +479,7 @@ class GatewayApp:
         self.rejected_frames = 0
         self.last_received_line = ""
         while not self.stop_event.is_set():
-            self.ui("Buscant micro:bit...", "Connecta-la per USB. " + WEBUSB_HINT)
+            self.ui("Buscant micro:bit...", "Connecta-la per USB.")
             try:
                 port = find_microbit_port()
                 if not port:
@@ -490,26 +490,26 @@ class GatewayApp:
                 reader = FrameReader()
                 last_rx = time.monotonic()
                 warned = False
-                self.ui("Connectat", f"Micro:bit a {port}. Esperant dades. " + WEBUSB_HINT)
+                self.ui("Connectat", f"Micro:bit a {port}. Esperant dades...")
                 while not self.stop_event.is_set():
                     raw = self.ser.readline(MAX_LINE + 1)
                     now = time.monotonic()
                     frames, dropped = reader.feed(raw, now)
                     self.rejected_frames += dropped
                     if dropped:
-                        self.ui("Trama incompleta descartada", WEBUSB_HINT)
+                        self.ui("Trama incompleta descartada", "Esperant la següent lectura.")
                     if raw:
                         last_rx = now
                         warned = False
                     elif now - last_rx >= SILENCE_WARNING and not warned:
-                        self.ui("Port connectat, sense dades", "Revisa el programa de la placa. " + WEBUSB_HINT)
+                        self.ui("Port connectat, sense dades", "Esperant dades de la micro:bit.")
                         warned = True
                     for frame in frames:
                         try:
                             line, values = parse_frame(frame, expected, require_crc)
                         except ValueError as exc:
                             self.rejected_frames += 1
-                            self.ui("Trama descartada", str(exc) + ". " + WEBUSB_HINT)
+                            self.ui("Trama descartada", str(exc))
                             continue
                         self.last_received_line = line
                         if now - last_attempt < interval:
@@ -541,7 +541,7 @@ class GatewayApp:
             except (serial.SerialException, OSError):
                 if not self.stop_event.is_set():
                     self.ui("Port ocupat o micro:bit desconnectada",
-                            "Reconnexió automàtica. Tanca altres lectors. " + WEBUSB_HINT)
+                            "Reconnexió automàtica...")
             finally:
                 try:
                     if self.ser and self.ser.is_open:
