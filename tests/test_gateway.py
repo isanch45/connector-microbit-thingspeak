@@ -159,6 +159,46 @@ class GatewayTests(unittest.TestCase):
         batch.configure({"1":"Temperatura"})
         self.assertEqual(batch.ingest("Temperatura","25",126), {"field1":"25"})
 
+    def test_cadence_15_minutes(self):
+        c=gateway.ReadingCadence()
+        c.observe("T",0)
+        self.assertIsNone(c.period("T"))
+        self.assertFalse(c.overdue("T",899))
+        c.observe("T",900)
+        self.assertIsNone(c.period("T"))
+        c.observe("T",1800)
+        self.assertEqual(c.period("T"),900)
+        self.assertFalse(c.overdue("T",2699))
+        self.assertFalse(c.overdue("T",3150))
+        self.assertTrue(c.overdue("T",3151))
+        c.observe("T",3600)
+        self.assertFalse(c.overdue("T",3600))
+
+    def test_cadence_distinct_sensors_and_change(self):
+        c=gateway.ReadingCadence()
+        for n in (0,20,40):
+            c.observe("T",n)
+        for n in (0,900,1800):
+            c.observe("H",n)
+        self.assertEqual(c.period("T"),20)
+        self.assertEqual(c.period("H"),900)
+        self.assertTrue(c.overdue("T",86))
+        c.observe("T",940)
+        self.assertEqual(c.period("T"),900)
+        c.observe("T",960)
+        c.observe("T",980)
+        self.assertEqual(c.period("T"),20)
+        c.reset()
+        self.assertIsNone(c.period("H"))
+
+    def test_cadence_ui_state_keeps_sent_reading(self):
+        self.assertIn("Enviat",gateway.sample_state(("23",100),100,900,False,False,True))
+        self.assertEqual(gateway.sample_state(("23",100),100,None,False,False,True),"Enviat · esperant següent")
+        self.assertEqual(gateway.sample_state(("23",100),100,900,True,False,True),"Lectura endarrerida")
+        self.assertEqual(gateway.sample_state(None,None,None,False,False,True),"Pendent de primera lectura")
+        self.assertEqual(gateway.sample_state(("23",100),100,900,False,True,True),"Pausat")
+        self.assertEqual(gateway.sample_state(("23",100),100,900,False,False,False),"Port desconnectat")
+
     def test_private_labels_use_read_key(self):
         response=MagicMock()
         response.json.return_value={"channel":{"id":3525716,"field1":"Temperatura"}}

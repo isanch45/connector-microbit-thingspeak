@@ -25,8 +25,8 @@ import requests
 import serial
 from serial.tools import list_ports
 
-APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.11 NOMS (beta)"
-APP_VERSION = "5.1.11-noms-beta"
+APP_NAME = "Connector Microbit-ThingSpeak-Serial v5.1.12 NOMS (beta)"
+APP_VERSION = "5.1.12-noms-beta"
 PROJECT_NAME = "Estació Meteorològica en Xarxa"
 AUTHOR = "Ignasi Sánchez Rodríguez"
 PROGRAM_NAME = "Mentoria 4.0"
@@ -46,7 +46,6 @@ BAUD = 115200
 DEFAULT_INTERVAL = 15
 MAX_LINE = 512
 PARTIAL_TIMEOUT = 2.0
-SILENCE_WARNING = 45.0
 RETRY_DELAY = 2.0
 GUIDE_URL = "https://makecode.microbit.org/device/usb/webusb"
 WEBUSB_HINT = "A MakeCode: fletxa al costat de Transfereix > Desconnecta. No treguis el cable USB."
@@ -231,6 +230,62 @@ class NamedBatch:
         self.pending.clear()
 
 
+class ReadingCadence:
+    """Learn per-sensor serial arrival intervals, not ThingSpeak upload intervals."""
+    def __init__(self):
+        self.last = {}
+        self.gaps = {}
+
+    def observe(self, name, now):
+        previous = self.last.get(name)
+        self.last[name] = now
+        if previous is not None:
+            gap = now - previous
+            if gap >= 0.1:
+                history = self.gaps.setdefault(name, [])
+                history.append(gap)
+                del history[:-3]
+
+    def period(self, name):
+        history = self.gaps.get(name, [])
+        if len(history) < 2:
+            return None
+        ordered = sorted(history)
+        # Adapt immediately to a longer observed interval; otherwise use a
+        # short median to smooth jitter and learn shorter programs.
+        return max(history[-1], ordered[len(ordered)//2])
+
+    def overdue(self, name, now):
+        period = self.period(name)
+        return period is not None and now-self.last[name] > max(45, period*1.5)
+
+    def reset(self):
+        self.last.clear()
+        self.gaps.clear()
+
+
+def format_period(seconds):
+    if seconds >= 3600:
+        return f"{seconds/3600:.1f} h"
+    if seconds >= 60:
+        return f"{seconds/60:.1f} min"
+    return f"{seconds:.1f} s"
+
+
+def sample_state(sample, sent, period, overdue, paused, connected):
+    if paused:
+        return "Pausat"
+    if not connected:
+        return "Port desconnectat"
+    if sample is None:
+        return "Pendent de primera lectura"
+    if overdue:
+        return "Lectura endarrerida"
+    if sent == sample[1]:
+        return "Enviat · esperant següent"
+    return "Rebut · pendent d'enviament"
+
+
 class PartialBatch:
     """Collect fresh mapped samples; never reuse an accepted/attempted batch."""
     def __init__(self, freshness=30):
@@ -354,7 +409,7 @@ class GatewayApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         root.title(APP_NAME)
-        root.geometry("800x535")
+        root.geometry("860x570")
         root.resizable(False, False)
 
         self.cfg = load_config()
@@ -377,6 +432,9 @@ class GatewayApp:
         self.live_values = {}
         self.live_sent = {}
         self.name_counts = {}
+        self.cadence = ReadingCadence()
+        self.serial_connected = False
+        self.live_wall_times = {}
 
         frame = ttk.Frame(root, padding=18)
         frame.pack(fill="both", expand=True)
@@ -401,10 +459,12 @@ class GatewayApp:
             box, textvariable=self.detail_var, wraplength=500
         ).pack(anchor="w", pady=(8, 0))
 
+        self.cadence_var = tk.StringVar(value="Freqüència de MakeCode: pendent de lectures")
+        ttk.Label(frame, textvariable=self.cadence_var, wraplength=800).pack(anchor="w", pady=(8,0))
         live = ttk.LabelFrame(frame, text="Sensors en directe", padding=8)
         live.pack(fill="both", expand=True, pady=(8,0))
-        self.live_table = ttk.Treeview(live, columns=("sensor","value","state"), show="headings", height=5)
-        for column,title,width in (("sensor","Sensor / camp",300),("value","Últim valor",125),("state","Estat",245)):
+        self.live_table = ttk.Treeview(live, columns=("sensor","value","last","next","state"), show="headings", height=5)
+        for column,title,width in (("sensor","Sensor / camp",185),("value","Últim valor",85),("last","Última lectura",110),("next","Següent (est.)",110),("state","Estat",245)):
             self.live_table.heading(column,text=title)
             self.live_table.column(column,width=width,anchor="w")
         scroll = ttk.Scrollbar(live, orient="vertical", command=self.live_table.yview)
@@ -446,29 +506,41 @@ class GatewayApp:
             return
         mapping = normalize_mapping(self.cfg.get("name_mapping"))
         now = time.monotonic()
-        try:
-            freshness = max(30, 2 * int(self.cfg.get("interval", DEFAULT_INTERVAL)))
-        except (ValueError,TypeError):
-            freshness = 30
         with self.names_lock:
             values = dict(self.live_values)
             sent = dict(self.live_sent)
+            walls = dict(self.live_wall_times)
+            connected = self.serial_connected
+            periods = {name:self.cadence.period(name) for name in mapping.values()}
+            late = {name:self.cadence.overdue(name,now) for name in mapping.values()}
+        learned = [v for v in periods.values() if v is not None]
+        if self.paused:
+            cadence_text = "Freqüència de MakeCode: pont pausat"
+        elif not connected:
+            cadence_text = "Freqüència de MakeCode: esperant connexió USB"
+        elif not learned:
+            cadence_text = "Freqüència de MakeCode: aprenent (3 lectures per sensor)"
+        else:
+            interval_text = format_period(min(learned))
+            if max(learned)-min(learned)>max(1,min(learned)*0.1):
+                interval_text += " – " + format_period(max(learned))
+            cadence_text = "Freqüència detectada: " + interval_text
+            if len(learned)<len(mapping):
+                cadence_text += " · alguns sensors encara en aprenentatge"
+            if any(late.values()):
+                cadence_text += " · alguna lectura endarrerida"
+        self.cadence_var.set(cadence_text)
         rows = []
         for field,name in mapping.items():
             sample = values.get(name)
-            if self.paused:
-                state = "Pausat"
-            elif not sample:
-                state = "Pendent de lectura"
-            elif now-sample[1] > freshness:
-                state = "Sense lectura recent"
-            elif sent.get(name) == sample[1]:
-                state = "Enviat"
-            else:
-                state = "Rebut · pendent d'enviament"
-            rows.append((f"Field {field} — {name}", sample[0] if sample else "—", state))
+            period = periods[name]
+            state = sample_state(sample,sent.get(name),period,late[name],self.paused,connected)
+            wall = walls.get(name)
+            last_text = time.strftime("%H:%M:%S",time.localtime(wall)) if wall is not None else "—"
+            next_text = time.strftime("%H:%M:%S",time.localtime(wall+period)) if wall is not None and period is not None and connected and not self.paused else "—"
+            rows.append((f"Field {field} — {name}", sample[0] if sample else "—",last_text,next_text,state))
         if not rows:
-            rows.append(("Sense camps assignats","—","Obre Emparellament de camps"))
+            rows.append(("Sense camps assignats","—","—","—","Obre Emparellament de camps"))
         for item in self.live_table.get_children():
             self.live_table.delete(item)
         for row in rows:
@@ -903,8 +975,9 @@ class GatewayApp:
                         self.live_sent.clear()
                         self.name_counts.clear()
                         self.detected_names.clear()
-                last_rx = time.monotonic()
-                warned = False
+                        self.cadence.reset()
+                        self.live_wall_times.clear()
+                        self.serial_connected = True
                 self.ui("Connectat", f"Micro:bit a {port}. Esperant dades...")
                 while not self.stop_event.is_set():
                     raw = self.ser.readline(MAX_LINE + 1)
@@ -913,12 +986,6 @@ class GatewayApp:
                     self.rejected_frames += dropped
                     if dropped:
                         self.ui("Trama incompleta descartada", "Esperant la següent lectura.")
-                    if raw:
-                        last_rx = now
-                        warned = False
-                    elif now - last_rx >= SILENCE_WARNING and not warned:
-                        self.ui("Port connectat, sense dades", "Esperant dades de la micro:bit.")
-                        warned = True
                     batch.configure(self.cfg.get("name_mapping", {}))
                     for frame in frames:
                         named = parse_named(frame)
@@ -945,6 +1012,8 @@ class GatewayApp:
                                         self.detected_names.add(name)
                                 if name in batch.mapping.values():
                                     self.live_values[name] = (value,now)
+                                    self.live_wall_times[name] = time.time()
+                                    self.cadence.observe(name,now)
                         batch.ingest(name,value,now)
                     if frames and not batch.mapping:
                         self.ui("Sensors detectats", "Obre Emparellament de camps i assigna els sensors.")
@@ -999,6 +1068,9 @@ class GatewayApp:
                 except Exception:
                     pass
                 self.ser = None
+                if hasattr(self,"names_lock"):
+                    with self.names_lock:
+                        self.serial_connected = False
             self.stop_event.wait(RETRY_DELAY)
 
     @staticmethod

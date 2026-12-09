@@ -6,7 +6,7 @@ Aplicació Windows que connecta una BBC micro:bit per USB/sèrie amb ThingSpeak.
 
 > **Estat del codi:** reconstrucció funcional de la versió 5.1.4 a partir del bytecode CPython 3.12 de l'EXE original. El fitxer Python original no s'ha recuperat literalment i el binari resultant no es considera idèntic al distribuït. Vegeu [la traçabilitat tècnica](docs/RECONSTRUCCIO.md).
 
-## Versió 5.1.11 NOMS beta
+## Versió 5.1.12 NOMS beta
 
 Edició exclusiva per a lectures amb nom (serial.writeValue). No envia CSV.
 Obre **Emparellament de camps** i assigna cada sensor detectat a Field 1–8.
@@ -97,3 +97,7 @@ El repositori **no garanteix equivalència binària ni verificació amb maquinar
 ### Canals privats
 
 A Emparellament de camps, obre Canal privat / ID manual. Pots indicar l’ID del canal i la Read API Key opcional per recuperar els noms privats. Es desen localment; no es publiquen. La Write API Key determina el canal d’escriptura i es verifica que coincideixi amb l’ID manual.
+
+### Freqüència de MakeCode automàtica
+
+La freqüència depèn del programa de la micro:bit. El connector aprèn l'interval de cada sensor després de tres lectures en una mateixa connexió. Mentre aprèn, no marca una espera com a error. Mostra l'hora de l'última lectura i la següent estimada. Una lectura és endarrerida si supera el 150% de l'interval après (mínim 45 s). En reconnectar o reiniciar, es torna a aprendre; no cal configurar l'interval dues vegades. L'interval mínim de ThingSpeak i la caducitat de les lectures pendents no canvien. No hi ha cap petició addicional a Internet.
